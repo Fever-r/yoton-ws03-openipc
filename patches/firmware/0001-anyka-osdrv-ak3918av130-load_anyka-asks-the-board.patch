@@ -1,0 +1,67 @@
+From: Fever-r <173034903+Fever-r@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 -0500
+Subject: [PATCH] anyka-osdrv-ak3918av130: load_anyka asks the board for what it does not ship
+
+A board that carries a sensor, or parts, the package has no module for
+can describe how to load them in /usr/share/openipc/anyka-board.sh instead
+of replacing load_anyka: board_ak_isp, board_sensor <name> and
+board_modules are called when they are defined, and the script behaves
+exactly as before when the file is absent.
+
+Proposed upstream as OpenIPC/firmware#3059 (open). Drop this patch when
+the pin moves past its merge.
+---
+ .../files/script/load_anyka                   | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/general/package/anyka-osdrv-ak3918av130/files/script/load_anyka b/general/package/anyka-osdrv-ak3918av130/files/script/load_anyka
+index 59dee5c5007097b4feebb45e3962f7a57d112aaf..7a7c308c448732b090b0ea925fd35a5eba070abc 100755
+--- a/general/package/anyka-osdrv-ak3918av130/files/script/load_anyka
++++ b/general/package/anyka-osdrv-ak3918av130/files/script/load_anyka
+@@ -8,6 +8,15 @@
+ 
+ vendor=$(ipcinfo -v)
+ 
++# A board that has a sensor, or parts, this package does not ship can say how
++# to load them here instead of replacing this script. The file may define
++#   board_ak_isp          load ak_isp, with the parameters the board's sensor
++#                         needs (called where ak_isp would be loaded)
++#   board_sensor <name>   load the module for sensor <name>; return 1 if it
++#                         has none (the sensor is then reported as unknown)
++#   board_modules         load further modules, after the video modules
++[ -r /usr/share/openipc/anyka-board.sh ] && . /usr/share/openipc/anyka-board.sh
++
+ log_vendor() {
+ 	logger -s -p daemon.info -t "${vendor:-anyka}" "$1"
+ }
+@@ -43,7 +52,7 @@ load_sensor() {
+ 			load sensor_sc3332
+ 			;;
+ 		*)
+-			return 1
++			command -v board_sensor >/dev/null 2>&1 && board_sensor "$1"
+ 			;;
+ 	esac
+ }
+@@ -58,7 +67,11 @@ insert_ko() {
+ 	load ak_uio
+ 	load ak_hcd
+ 
+-	load ak_isp
++	if command -v board_ak_isp >/dev/null 2>&1; then
++		board_ak_isp
++	else
++		load ak_isp
++	fi
+ 	SENSOR=$(fw_printenv -n sensor 2>/dev/null)
+ 	if [ -n "${SENSOR}" ]; then
+ 		log_vendor "Get data from environment and set SENSOR as ${SENSOR}"
+@@ -74,6 +87,8 @@ insert_ko() {
+ 
+ 	load ak_venc_adapter
+ 	load ak_venc_bridge
++	command -v board_modules >/dev/null 2>&1 && board_modules
++	return 0
+ }
+ 
+ remove_ko() {

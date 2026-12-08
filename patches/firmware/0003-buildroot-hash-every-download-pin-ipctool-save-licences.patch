@@ -1,0 +1,209 @@
+From: Fever-r <173034903+Fever-r@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 -0500
+Subject: [PATCH] buildroot: hash every download, pin ipctool, and save the licence texts
+
+So that BR2_DOWNLOAD_FORCE_CHECK_HASHES=y can be set for the release build
+and make legal-info completes with correct metadata:
+
+- hash files for ipctool, libcurl-openipc, mbedtls-openipc and
+  atbm606x-openipc, and the kernel tarball's hash;
+- ipctool pinned to c78bb2b7ee2b8b9ea8d8cda0fca45210f580cc4f instead of a
+  moving ref;
+- mbedtls-openipc declared Apache-2.0 OR GPL-2.0-or-later with its real
+  LICENSE file; atbm606x-openipc declared GPL-2.0, MIT;
+- the custom-tarball kernel saves COPYING as its licence file.
+---
+ general/linux/linux-ext-ws03-license.mk       | 41 +++++++++++++++++++
+ general/package/all-patches/linux/linux.hash  | 18 ++++++++
+ .../atbm606x-openipc/atbm606x-openipc.hash    |  7 ++++
+ .../atbm606x-openipc/atbm606x-openipc.mk      |  8 +++-
+ general/package/ipctool/ipctool.hash          |  9 ++++
+ general/package/ipctool/ipctool.mk            |  8 +++-
+ .../libcurl-openipc/libcurl-openipc.hash      |  7 ++++
+ .../mbedtls-openipc/mbedtls-openipc.hash      |  7 ++++
+ .../mbedtls-openipc/mbedtls-openipc.mk        |  9 +++-
+ 9 files changed, 110 insertions(+), 4 deletions(-)
+
+diff --git a/general/linux/linux-ext-ws03-license.mk b/general/linux/linux-ext-ws03-license.mk
+new file mode 100644
+index 0000000000000000000000000000000000000000..74c107c5017714a999a596a8086976ea15bafca6
+--- /dev/null
++++ b/general/linux/linux-ext-ws03-license.mk
+@@ -0,0 +1,41 @@
++################################################################################
++#
++# ws03-license: save the pinned kernel's licence text into legal-info
++#
++################################################################################
++
++# Buildroot sets LINUX_LICENSE_FILES only for BR2_LINUX_KERNEL_LATEST_VERSION
++# (linux/linux.mk:7-13). This tree's boards pin a custom tarball
++# (BR2_LINUX_KERNEL_CUSTOM_TARBALL), so without this file the legal-info run
++# prints "linux-custom: cannot save license (LINUX_LICENSE_FILES not defined)",
++# the manifest's licence-files column is empty and the release bundle carries no
++# kernel licence text (legal audit P1-7).
++#
++# How this takes effect: linux/linux.mk includes every
++# $(BR2_EXTERNAL_DIRS)/linux/linux-ext-*.mk at line ~600, *after* the
++# conditional that sets LINUX_LICENSE_FILES and *before* its final
++# $(eval $(kconfig-package)), so the assignment below is what the package
++# infrastructure reads. Verified with `make printvars VARS=LINUX_LICENSE_FILES`
++# (prints GPL-2.0.txt, and LINUX_MANIFEST_LICENSE_FILES with it).
++#
++# Why a copy, and why the hook is a *legal-info* hook:
++#  - Buildroot's in-tree linux/linux.hash pins a COPYING sha256 for kernel.org
++#    release tarballs. support/download/check-hash tests every hash line whose
++#    filename matches and aborts on the first mismatch, so a licence file named
++#    plain COPYING fails legal-info for this 4.4 fork (its COPYING is
++#    af806730…, the listed one is fb5a425b…). A second COPYING line in
++#    BR2_GLOBAL_PATCH_DIR does not help: all hash files are consulted, and that
++#    one is shared with every other board. So the kernel's own COPYING is
++#    copied to a name of its own and that name's hash lives in
++#    package/all-patches/linux/linux.hash.
++#  - The copy cannot be a LINUX_POST_PATCH_HOOKS entry: package/linux-patcher/
++#    linux-patcher.mk assigns that variable (not +=) to drop Buildroot's yylloc
++#    patches, and general/external.mk re-includes every package .mk after
++#    linux/linux.mk, so that assignment runs last and drops anything appended
++#    here. LINUX_PRE_LEGAL_INFO_HOOKS is expanded by the legal-info recipe
++#    itself, which is the only place the copy is needed.
++define WS03_LINUX_LICENSE_COPY
++	cp $(LINUX_DIR)/COPYING $(LINUX_DIR)/GPL-2.0.txt
++endef
++LINUX_PRE_LEGAL_INFO_HOOKS += WS03_LINUX_LICENSE_COPY
++LINUX_LICENSE_FILES = GPL-2.0.txt
+diff --git a/general/package/all-patches/linux/linux.hash b/general/package/all-patches/linux/linux.hash
+new file mode 100644
+index 0000000000000000000000000000000000000000..92c83ed09fc83d1f276e39d275da959a4dbcfd44
+--- /dev/null
++++ b/general/package/all-patches/linux/linux.hash
+@@ -0,0 +1,18 @@
++# Hashes for a kernel fetched as BR2_LINUX_KERNEL_CUSTOM_TARBALL. Buildroot
++# opens a hash file here (BR2_GLOBAL_PATCH_DIR/<pkg>/<pkg>.hash) for package
++# versions it does not ship a hash for, which a custom tarball always is.
++# linux/linux.hash itself still carries the kernel.org release tarballs and the
++# COPYING of a modern kernel; both stay untouched, see
++# general/linux/linux-ext-ws03-license.mk for why the licence file is copied to
++# GPL-2.0.txt rather than named COPYING.
++
++# GitHub archive of OpenIPC/linux at the commit the WS03 board pins
++# (BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION in
++# br-ext-chip-anyka/configs/ak3918av130_ws03_lite_defconfig). Locally computed
++# from the cached download; GitHub does not publish checksums for commit
++# archives.
++sha256  79e54ce90e5a91235e074071b253ffe1cfda7098b1381965e25805536df616dc  4e731eda0651a808ef324747c6942311a3bfca26.tar.gz
++
++# License file, locally computed. The kernel's COPYING, as copied by the
++# WS03_LINUX_LICENSE_COPY post-patch hook above.
++sha256  af8067302947c01fd9eee72befa54c7e3ef8a48fecde7fd71277f2290b2bf0f7  GPL-2.0.txt
+diff --git a/general/package/atbm606x-openipc/atbm606x-openipc.hash b/general/package/atbm606x-openipc/atbm606x-openipc.hash
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa3dd5b62dab7d3bba6715ea2d53e562eed3a179
+--- /dev/null
++++ b/general/package/atbm606x-openipc/atbm606x-openipc.hash
+@@ -0,0 +1,7 @@
++# github helper tarball at the pinned commit (openipc/atbm_60xx).
++sha256  4718f935fb3595ba6e6ede747ad88024ece05bc7067595f1c4e0dddb1028cd58  atbm606x-openipc-81897066d589a3e3e00db07c2bb0f3e58aae192e.tar.gz
++
++# License files, locally computed. LICENSE is OpenIPC's MIT (2023);
++# hal_apollo/ap.c carries the GPL-2.0 header the driver code is under (2016).
++sha256  67a6940dfcfd2e4d1c2fdd4893836d7bb2cecfc2981dda4db9a68da1240c3e5d  LICENSE
++sha256  b67c6716f34c70171460182d5cdb3669f965be373945803c884b64baf9ce221a  hal_apollo/ap.c
+diff --git a/general/package/atbm606x-openipc/atbm606x-openipc.mk b/general/package/atbm606x-openipc/atbm606x-openipc.mk
+index 19326938f57c00be1e7099f7f9ea6ccea76ff31d..8ee4235fc24f256165420d6a6c6994956c755ace 100644
+--- a/general/package/atbm606x-openipc/atbm606x-openipc.mk
++++ b/general/package/atbm606x-openipc/atbm606x-openipc.mk
+@@ -9,7 +9,13 @@
+ ATBM606X_OPENIPC_SITE = $(call github,openipc,atbm_60xx,$(ATBM606X_OPENIPC_VERSION))
+ ATBM606X_OPENIPC_VERSION = 81897066d589a3e3e00db07c2bb0f3e58aae192e
+ 
+-ATBM606X_OPENIPC_LICENSE = GPL-2.0
++# Two licences, on different parts (audit P1-8): the repository's top-level
++# LICENSE is OpenIPC's MIT (2023), while the driver code carries AltoBeam's
++# GPL-2.0 header (2016) -- hal_apollo/ap.c is the representative file, and its
++# first paragraph is the GPL-2.0 grant. With neither file listed, legal-info
++# saved no text at all and the manifest's licence-files column stayed empty.
++ATBM606X_OPENIPC_LICENSE = GPL-2.0, MIT
++ATBM606X_OPENIPC_LICENSE_FILES = LICENSE hal_apollo/ap.c
+ 
+ # The tree has no .config: its settings are passed instead, as for
+ # atbm60xx. ATBM_BUILD_IN_KERNEL=n is what makes its top Makefile build
+diff --git a/general/package/ipctool/ipctool.hash b/general/package/ipctool/ipctool.hash
+new file mode 100644
+index 0000000000000000000000000000000000000000..26dd8008b41f992b59d90b073aa087c931089092
+--- /dev/null
++++ b/general/package/ipctool/ipctool.hash
+@@ -0,0 +1,9 @@
++# github helper tarball at the pinned commit. The bytes are the ones the build
++# already used: the cached download was fetched as archive/HEAD.tar.gz and its
++# root directory is ipctool-c78bb2b7ee2b8b9ea8d8cda0fca45210f580cc4f/, i.e. HEAD
++# resolved to this commit at fetch time (audit P1-9). The same archive renamed
++# to the pinned name is what keeps an offline rebuild working.
++sha256  d7060b2a0b6a60526778e67846d5df05ac6e62f209459f04885b2f767d7c8fb5  ipctool-c78bb2b7ee2b8b9ea8d8cda0fca45210f580cc4f.tar.gz
++
++# License file, locally computed.
++sha256  67a6940dfcfd2e4d1c2fdd4893836d7bb2cecfc2981dda4db9a68da1240c3e5d  LICENSE
+diff --git a/general/package/ipctool/ipctool.mk b/general/package/ipctool/ipctool.mk
+index 33d0f9f659dc8ba4b65dae8219dca6e56e92e47f..0d6778f513ea9ec486ea70b20da81fd5d2b01783 100644
+--- a/general/package/ipctool/ipctool.mk
++++ b/general/package/ipctool/ipctool.mk
+@@ -5,7 +5,13 @@
+ ################################################################################
+ 
+ IPCTOOL_SITE = $(call github,openipc,ipctool,$(IPCTOOL_VERSION))
+-IPCTOOL_VERSION = HEAD
++# Was HEAD, which is a moving ref: not reproducible, and re-fetchable only while
++# upstream's default branch still points there. The cached tarball's root
++# directory (ipctool-c78bb2b7ee2b8b9ea8d8cda0fca45210f580cc4f/) proves the commit
++# the build actually used, so pin that (audit P1-9). Changing the version
++# changes the tarball name the github helper asks for
++# (ipctool-<version>.tar.gz), which is why ipctool.hash names the pinned file.
++IPCTOOL_VERSION = c78bb2b7ee2b8b9ea8d8cda0fca45210f580cc4f
+ 
+ IPCTOOL_LICENSE = MIT
+ IPCTOOL_LICENSE_FILES = LICENSE
+diff --git a/general/package/libcurl-openipc/libcurl-openipc.hash b/general/package/libcurl-openipc/libcurl-openipc.hash
+new file mode 100644
+index 0000000000000000000000000000000000000000..b31a7aff66e36ceb82fd4f3051e1d6a2bdbe975c
+--- /dev/null
++++ b/general/package/libcurl-openipc/libcurl-openipc.hash
+@@ -0,0 +1,7 @@
++# From https://curl.se/download/curl-8.15.0.tar.xz.sha256 (the release
++# directory publishes a sha256 beside every tarball; this one was recomputed
++# from the cached copy as well).
++sha256  6cd0a8a5b126ddfda61c94dc2c3fc53481ba7a35461cf7c5ab66aa9d6775b609  curl-8.15.0.tar.xz
++
++# License file, locally computed. curl's COPYING is the MIT-like curl licence.
++sha256  e18f1989333b70044b2adfb7dc2f905d0119dbdcac3bc9f4bc9d540e3a29de5b  COPYING
+diff --git a/general/package/mbedtls-openipc/mbedtls-openipc.hash b/general/package/mbedtls-openipc/mbedtls-openipc.hash
+new file mode 100644
+index 0000000000000000000000000000000000000000..cca8e461017f6d9285efec15291b6d8df4822118
+--- /dev/null
++++ b/general/package/mbedtls-openipc/mbedtls-openipc.hash
+@@ -0,0 +1,7 @@
++# Locally computed from the cached release tarball (mbedtls releases are
++# published by TrustedFirmware on GitHub with no upstream checksum file).
++sha256  ec35b18a6c593cf98c3e30db8b98ff93e8940a8c4e690e66b41dfc011d678110  mbedtls-3.6.4.tar.bz2
++
++# License file, locally computed. The tarball ships this one file and it holds
++# both the Apache-2.0 and the GPL-2.0-or-later texts.
++sha256  9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b  LICENSE
+diff --git a/general/package/mbedtls-openipc/mbedtls-openipc.mk b/general/package/mbedtls-openipc/mbedtls-openipc.mk
+index d57ba9bc60cf8b28efaddb887bce5c85c2f33d3e..d680d19544e558fbdc5011681807d52adb333540 100644
+--- a/general/package/mbedtls-openipc/mbedtls-openipc.mk
++++ b/general/package/mbedtls-openipc/mbedtls-openipc.mk
+@@ -16,8 +16,13 @@ MBEDTLS_OPENIPC_CONF_OPTS = \
+ 	-DENABLE_PROGRAMS=$(if $(BR2_PACKAGE_MBEDTLS_OPENIPC_PROGRAMS),ON,OFF) \
+ 	-DENABLE_TESTING=OFF -DBUILD_SHARED_LIBS=OFF
+ MBEDTLS_OPENIPC_INSTALL_STAGING = YES
+-MBEDTLS_OPENIPC_LICENSE = Apache-2.0
+-MBEDTLS_OPENIPC_LICENSE_FILES = apache-2.0.txt
++# 3.6.4's release tarball ships one LICENSE file holding both texts: the
++# project is dual-licensed Apache-2.0 OR GPL-2.0-or-later, and the image takes
++# it under Apache-2.0. A single-licence value here, or the old
++# apache-2.0.txt name (the file that never existed), makes legal-info fail
++# with "cp: cannot stat '.../apache-2.0.txt'" before it writes any manifest.
++MBEDTLS_OPENIPC_LICENSE = Apache-2.0 OR GPL-2.0-or-later
++MBEDTLS_OPENIPC_LICENSE_FILES = LICENSE
+ 
+ MBEDTLS_OPENIPC_CONFIG_H = $(@D)/include/mbedtls/mbedtls_config.h
+ 

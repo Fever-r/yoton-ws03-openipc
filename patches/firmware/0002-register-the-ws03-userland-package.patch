@@ -1,0 +1,75 @@
+From: Fever-r <173034903+Fever-r@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 -0500
+Subject: [PATCH] general: register the ws03-userland package and its overlay
+
+Sources the package's Config.in, applies its overlay after the shared one
+(so the WS03 S85ws03httpd and S50dropbear without -B win), runs its
+post-build hook, keeps one unused staging module out of the AV130 lite
+rootfs, and enables BusyBox fsync, which the panel's settings writes use.
+---
+ general/package/Config.in                      | 1 +
+ general/package/busybox/busybox.config         | 2 +-
+ general/scripts/excludes/ak3918av130_lite.list | 3 +++
+ general/scripts/late-overlays.list             | 7 +++++++
+ general/scripts/late-post-build-hooks.list     | 1 +
+ 5 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/general/package/Config.in b/general/package/Config.in
+index 2ecb96227308db14eddce2dc90a3b09703c3aa58..b23e6e9e7e991ce0e4cf88e524df51d68a2a1205 100644
+--- a/general/package/Config.in
++++ b/general/package/Config.in
+@@ -151,6 +151,7 @@ source "$BR2_EXTERNAL_GENERAL_PATH/package/webrtc-audio-processing-openipc/Confi
+ source "$BR2_EXTERNAL_GENERAL_PATH/package/wifibroadcast-ng/Config.in"
+ source "$BR2_EXTERNAL_GENERAL_PATH/package/wireguard-tools-openipc/Config.in"
+ source "$BR2_EXTERNAL_GENERAL_PATH/package/wpa_supplicant-openipc/Config.in"
++source "$BR2_EXTERNAL_GENERAL_PATH/package/ws03-userland/Config.in"
+ source "$BR2_EXTERNAL_GENERAL_PATH/package/wq9001/Config.in"
+ source "$BR2_EXTERNAL_GENERAL_PATH/package/xiongmai-opensdk/Config.in"
+ source "$BR2_EXTERNAL_GENERAL_PATH/package/xiongmai-opensdk-xm510/Config.in"
+diff --git a/general/package/busybox/busybox.config b/general/package/busybox/busybox.config
+index 2bcf4d5e63cbcae38ae7e6e8919a53fcd5e0b797..918e62f73f62695ecb574f5b9a33886e2e85f52e 100644
+--- a/general/package/busybox/busybox.config
++++ b/general/package/busybox/busybox.config
+@@ -326,7 +326,7 @@ CONFIG_STTY=y
+ # CONFIG_SUM is not set
+ CONFIG_SYNC=y
+ # CONFIG_FEATURE_SYNC_FANCY is not set
+-# CONFIG_FSYNC is not set
++CONFIG_FSYNC=y
+ # CONFIG_TAC is not set
+ CONFIG_TAIL=y
+ CONFIG_FEATURE_FANCY_TAIL=y
+diff --git a/general/scripts/excludes/ak3918av130_lite.list b/general/scripts/excludes/ak3918av130_lite.list
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bbc8aa87640a26fb13edbcbf779f4a3fc94804b
+--- /dev/null
++++ b/general/scripts/excludes/ak3918av130_lite.list
+@@ -0,0 +1,3 @@
++# Built only so that the kernel keeps its wireless-extensions core for
++# atbm606x-openipc's cfg80211 (see the kernel config fragment); nothing loads it.
++/lib/modules/4.4.302-cip94/kernel/drivers/staging/rtl8712/r8712u.ko
+diff --git a/general/scripts/late-overlays.list b/general/scripts/late-overlays.list
+index 4c834f90977f312414d500c159430d1cb91f57bd..5cc48ae53b0e14d8d8d7e14afade94d251282520 100644
+--- a/general/scripts/late-overlays.list
++++ b/general/scripts/late-overlays.list
+@@ -5,3 +5,10 @@ BR2_PACKAGE_OPENIPC_NFS_ROOT:package/openipc-nfs-root/overlay
+ # overlay so a majestic-free image carries no license for software it does
+ # not have -- both gates key on the files' presence.
+ BR2_PACKAGE_MAJESTIC:package/majestic/overlay
++# WS03 panel, init scripts, and the claim page. Applied after the shared
++# overlay so the panel's S85ws03httpd (which serves the one-time setup page
++# while the camera is unclaimed) wins. The overlay also carries S50dropbear: a
++# copy of the shared script with -B dropped, because -B lets dropbear accept an
++# empty root password and an unclaimed camera's password IS empty. Claiming on
++# this board uses the setup page, the SD card or the serial console, not SSH.
++BR2_PACKAGE_WS03_USERLAND:package/ws03-userland/overlay
+diff --git a/general/scripts/late-post-build-hooks.list b/general/scripts/late-post-build-hooks.list
+index 1a5e568c2ee8a15ac2f04ac33b8ec1a692dcbda9..48967406d62967bbec023689245e1b7c1db59902 100644
+--- a/general/scripts/late-post-build-hooks.list
++++ b/general/scripts/late-post-build-hooks.list
+@@ -5,4 +5,5 @@ BR2_PACKAGE_EXFATPROGS:scripts/prune-exfatprogs.sh
+ BR2_PACKAGE_E2FSPROGS:scripts/prune-e2fsprogs.sh
+ BR2_PACKAGE_ANYKA_OSDRV_AK3918AV100:package/anyka-osdrv-ak3918av100/post-build-hook.sh
+ BR2_PACKAGE_ANYKA_OSDRV_AK3918AV130:package/anyka-osdrv-ak3918av130/post-build-hook.sh
++BR2_PACKAGE_WS03_USERLAND:package/ws03-userland/post-build-hook.sh
+ BR2_PACKAGE_XIONGMAI_OSDRV_XM530:package/xiongmai-osdrv-xm530/post-build-hook.sh
