@@ -1,0 +1,85 @@
+# Builds single-file ws03-flasher binaries for Linux, macOS and Windows with PyInstaller,
+# runs the selftest and the unit tests on each, and attaches the binaries plus a
+# SHA256SUMS file to the GitHub Release of the pushed tag. Pull requests and pushes to main
+# only run the tests. No secrets are used beyond the default GITHUB_TOKEN.
+name: release-flasher
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: selftest and unit tests (no hardware, no network)
+        working-directory: tools/ws03-flasher
+        run: |
+          python -I -B ws03_flasher.py selftest
+          python -I -B -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            asset: ws03-flasher-linux-x86_64
+          - os: macos-14
+            asset: ws03-flasher-macos-arm64
+          - os: windows-2022
+            asset: ws03-flasher-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install build tools
+        run: python -m pip install --upgrade pip pyinstaller pyserial
+      - name: build
+        shell: bash
+        working-directory: tools/ws03-flasher
+        run: |
+          python -I -B ws03_flasher.py selftest
+          python -m PyInstaller --onefile --clean --noconfirm --name ws03-flasher \
+            --hidden-import serial --hidden-import serial.tools.list_ports \
+            --distpath dist --workpath build ws03_flasher.py
+          BIN=dist/ws03-flasher; [ -f "$BIN" ] || BIN=dist/ws03-flasher.exe
+          "$BIN" --version
+          "$BIN" selftest
+          mkdir -p ../../out && cp "$BIN" "../../out/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: checksums
+        working-directory: out
+        run: sha256sum ws03-flasher-* > SHA256SUMS-flasher.txt && cat SHA256SUMS-flasher.txt
+      - name: attach to the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" out/* --clobber --repo "${GITHUB_REPOSITORY}"
