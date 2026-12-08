@@ -1,0 +1,331 @@
+#!/bin/sh
+# Wi-Fi link watchdog for the claimed, station-mode camera.
+#
+# A camera left the LAN for good in the overnight soak. If it was a supplicant
+# exit or an ATBM USB wedge with Linux still running, nothing at runtime tried
+# to restore the link. This loop checks
+# the link every INTERVAL seconds and escalates: rejoin, then reboot.
+#
+# Usage: wifi-watchdog run | step | status
+#   run     loop forever (step, sleep)
+#   step    one check plus any action (host tests drive this)
+#   status  print counters and why it would be inert, change nothing
+#
+# Keep forks low: one IPv4 address query per 30 s, and one short ARP probe
+# when RX is idle. An ICMP-only check would misdiagnose gateways that drop ping.
+#
+# Every path and threshold can be overridden through WS03_WIFIWD_* so the host
+# test can run it against a sandbox.
+
+SYSNET=${WS03_WIFIWD_SYSNET:-/sys/class/net}
+PROC=${WS03_WIFIWD_PROC:-/proc}
+SHADOW=${WS03_WIFIWD_SHADOW:-/etc/shadow}
+UPGRADE_LOCK=${WS03_WIFIWD_UPGRADE_LOCK:-/tmp/sysupgrade.lock}
+APMODE=${WS03_WIFIWD_APMODE:-/tmp/ws03_ap_mode}
+PAIRING=${WS03_WIFIWD_PAIRING:-/etc/ws03_pairing}
+APPLY_LOCK=${WS03_WIFIWD_APPLY_LOCK:-/tmp/ws03_wifi_apply.lock}
+WPACONF=${WS03_WIFIWD_WPACONF:-/etc/wpa_supplicant.conf}
+WPAPID=${WS03_WIFIWD_WPAPID:-/var/run/wpa_supplicant.wlan0.pid}
+ROUTE=${WS03_WIFIWD_ROUTE:-/proc/net/route}
+RUNSTATE=${WS03_WIFIWD_RUNSTATE:-/tmp/ws03_wifiwd.state}
+BACKOFF=${WS03_WIFIWD_BACKOFF:-/etc/ws03_wifiwd.backoff}
+OFF=${WS03_WIFIWD_OFF:-/etc/ws03_wifiwd.off}
+LOG=${WS03_WIFIWD_LOG:-/tmp/ws03.log}
+S95=${WS03_WIFIWD_S95:-/etc/init.d/S95ws03}
+INTERVAL=${WS03_WIFIWD_INTERVAL:-30}
+T2A=${WS03_WIFIWD_T2A:-4}
+T2B=${WS03_WIFIWD_T2B:-8}
+T3=${WS03_WIFIWD_T3:-20}
+GONE=${WS03_WIFIWD_GONE:-4}
+HEALTHY_CLEAR=${WS03_WIFIWD_HEALTHY_CLEAR:-20}
+REBOOT_GRACE=${WS03_WIFIWD_REBOOT_GRACE:-90}
+
+bad=0
+gone=0
+healthy=0
+rx=
+INERT_WHY=
+REASON=
+GW=
+
+wd_log() {
+    logger -t ws03-wifiwd -p daemon.warn "$1" 2>/dev/null
+    echo "ws03-wifiwd: $1" >> "$LOG"
+}
+
+# Counters live in tmpfs, so a reboot starts them from zero.
+load_state() {
+    bad=0; gone=0; healthy=0; rx=
+    [ -r "$RUNSTATE" ] || return 0
+    read -r bad gone healthy rx < "$RUNSTATE"
+    case "$bad" in ''|*[!0-9]*) bad=0 ;; esac
+    case "$gone" in ''|*[!0-9]*) gone=0 ;; esac
+    case "$healthy" in ''|*[!0-9]*) healthy=0 ;; esac
+    case "$rx" in *[!0-9]*) rx= ;; esac
+}
+
+save_state() {
+    echo "$bad $gone $healthy $rx" > "$RUNSTATE"
+}
+
+# Same meaning as ws03_claimed() in S95ws03: root has a non-empty hash field.
+claimed() {
+    local u h rest c=1
+    [ -r "$SHADOW" ] || return 1
+    while IFS=: read -r u h rest; do
+        if [ "$u" = root ]; then
+            [ -n "$h" ] && c=0
+            break
+        fi
+    done < "$SHADOW"
+    return $c
+}
+
+# Same test as has_ssid() in S95ws03 (ssid= at line start, not scan_ssid=).
+conf_has_ssid() {
+    local l
+    [ -s "$WPACONF" ] || return 1
+    while read -r l || [ -n "$l" ]; do
+        case "$l" in ssid=*) return 0 ;; esac
+    done < "$WPACONF"
+    return 1
+}
+
+# 0 = the watchdog must do nothing right now; INERT_WHY says why.
+# An upgrade lock outranks everything, so it is tested first.
+inert() {
+    local lp
+    INERT_WHY=
+    if [ -e "$UPGRADE_LOCK" ]; then INERT_WHY=upgrade; return 0; fi
+    if [ -e "$OFF" ]; then INERT_WHY=opt-out; return 0; fi
+    if ! claimed; then INERT_WHY=unclaimed; return 0; fi
+    if [ -e "$APMODE" ]; then INERT_WHY=setup-ap; return 0; fi
+    if [ -e "$PAIRING" ]; then INERT_WHY=pairing; return 0; fi
+    if [ -e "$APPLY_LOCK" ]; then
+        lp=
+        read -r lp < "$APPLY_LOCK"
+        case "$lp" in ''|*[!0-9]*) lp= ;; esac
+        if [ -n "$lp" ] && [ -d "$PROC/$lp" ]; then INERT_WHY=wifi-apply; return 0; fi
+        # Writer died without cleaning up; a stale lock must not mute us forever.
+        rm -f "$APPLY_LOCK"
+    fi
+    if ! conf_has_ssid; then INERT_WHY=no-ssid; return 0; fi
+    return 1
+}
+
+# wpa_supplicant alive? The pidfile and comm are read with builtins; one pidof
+# fork only when the pidfile is missing altogether.
+wpa_alive() {
+    local p c=
+    if [ -r "$WPAPID" ]; then
+        read -r p < "$WPAPID"
+        case "$p" in ''|*[!0-9]*) return 1 ;; esac
+        [ -d "$PROC/$p" ] || return 1
+        [ -r "$PROC/$p/comm" ] || return 1
+        read -r c < "$PROC/$p/comm"
+        [ "$c" = wpa_supplicant ]
+        return
+    fi
+    pidof wpa_supplicant >/dev/null 2>&1
+}
+
+# Default route through wlan0; sets GW to the dotted-quad gateway ("" when the
+# route is on-link). Fields in /proc/net/route are little-endian hex.
+default_route_via_wlan0() {
+    local ifc dst gw flags rest found=1 g b1 b2 b3 b4
+    GW=
+    [ -r "$ROUTE" ] || return 1
+    while read -r ifc dst gw flags rest; do
+        if [ "$ifc" = wlan0 ] && [ "$dst" = 00000000 ]; then
+            case "$flags" in *[13579bBdDfF]) ;; *) continue ;; esac
+            found=0
+            break
+        fi
+    done < "$ROUTE"
+    [ "$found" = 0 ] || return 1
+    case "$gw" in
+        ????????) ;;
+        *) return 0 ;;
+    esac
+    case "$gw" in *[!0-9A-Fa-f]*|00000000) return 0 ;; esac
+    g=$gw
+    b1=${g%??????}
+    b2=${g#??}; b2=${b2%????}
+    b3=${g#????}; b3=${b3%??}
+    b4=${g#??????}
+    GW="$((0x$b4)).$((0x$b3)).$((0x$b2)).$((0x$b1))"
+    return 0
+}
+
+# 0 = link healthy, else REASON names the first failing check.
+# Return 2 = wlan0 missing, 3 = wpa_supplicant dead (tier 1), 1 = other.
+check_link() {
+    local st rxnow addr
+    REASON=
+    if [ ! -e "$SYSNET/wlan0" ]; then REASON="wlan0 missing"; return 2; fi
+    if ! wpa_alive; then REASON="wpa_supplicant not running"; return 3; fi
+    read -r st < "$SYSNET/wlan0/operstate"
+    if [ "$st" != up ]; then REASON="operstate $st"; return 1; fi
+    addr=$(ip -4 addr show dev wlan0 scope global 2>/dev/null)
+    case "$addr" in *"inet "*) ;; *) REASON="no global IPv4 address"; return 1 ;; esac
+    if ! default_route_via_wlan0; then REASON="no default route via wlan0"; return 1; fi
+    rxnow=
+    read -r rxnow < "$SYSNET/wlan0/statistics/rx_packets"
+    case "$rxnow" in ''|*[!0-9]*) rxnow= ;; esac
+    # The first step has no baseline; the next one compares against it.
+    if [ -z "$rx" ] || { [ -n "$rxnow" ] && [ "$rxnow" -gt "$rx" ]; }; then
+        rx=$rxnow
+        return 0
+    fi
+    rx=$rxnow
+    if [ -n "$GW" ] && arping -I wlan0 -c 1 -w 3 "$GW" >/dev/null 2>&1; then
+        return 0
+    fi
+    # Routes without a next hop give us no reliable remote liveness probe.
+    [ -n "$GW" ] || return 0
+    REASON="no rx traffic and gateway unreachable"
+    return 1
+}
+
+backoff_n() {
+    local n=0
+    [ -r "$BACKOFF" ] && read -r n < "$BACKOFF"
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    echo "$n"
+}
+
+backoff_mult() {
+    case "$1" in
+        0) echo 1 ;;
+        1) echo 2 ;;
+        2) echo 4 ;;
+        *) echo 6 ;;
+    esac
+}
+
+tier3() {
+    local n="$1"
+    # The upgrade lock (or any other inert condition) may have appeared while
+    # this step was running; a reboot mid-flash would brick the camera.
+    if inert; then
+        wd_log "tier 3 skipped, inert ($INERT_WHY)"
+        return 0
+    fi
+    # sysupgrade also claims this path with noclobber and respects empty
+    # (legacy) locks. Hold it until init reboots; checking alone leaves a
+    # gap in which an upgrade could start while reboot is already pending.
+    if ! (set -C; : > "$UPGRADE_LOCK") 2>/dev/null; then
+        wd_log "tier 3 skipped, upgrade lock busy"
+        return 0
+    fi
+    wd_log "tier 3 REBOOT: $REASON (bad=$bad gone=$gone backoff=$n)"
+    # Only now touch flash: the counter exists to stop an unfixable link from
+    # rebooting every 10 minutes forever.
+    echo $((n + 1)) > "$BACKOFF"
+    sync
+    reboot
+    sleep "$REBOOT_GRACE"
+    wd_log "tier 3: clean reboot did not complete in $REBOOT_GRACE s"
+    rm -f "$UPGRADE_LOCK"
+}
+
+tier2a() {
+    local p
+    wd_log "tier 2a reconnect + DHCP renew: $REASON (bad=$bad)"
+    wpa_cli -i wlan0 reconnect >/dev/null 2>&1
+    for p in $(pidof udhcpc 2>/dev/null); do
+        kill -USR1 "$p" 2>/dev/null
+    done
+}
+
+rejoin() {
+    "$S95" wifi-rejoin >/dev/null 2>&1
+}
+
+step() {
+    local rc n mult tier1=0
+    load_state
+    if inert; then
+        bad=0; gone=0; healthy=0; rx=
+        save_state
+        return 0
+    fi
+    check_link
+    rc=$?
+    if [ "$rc" = 0 ]; then
+        bad=0; gone=0
+        healthy=$((healthy + 1))
+        if [ "$healthy" -ge "$HEALTHY_CLEAR" ] && [ -e "$BACKOFF" ]; then
+            rm -f "$BACKOFF"
+            wd_log "link healthy for $healthy checks, reboot backoff cleared"
+        fi
+        save_state
+        return 0
+    fi
+    healthy=0
+    bad=$((bad + 1))
+    if [ "$rc" = 2 ]; then
+        gone=$((gone + 1))
+        rx=
+    else
+        gone=0
+    fi
+    if inert; then
+        bad=0; gone=0; healthy=0; rx=
+        save_state
+        return 0
+    fi
+    if [ "$rc" = 3 ]; then
+        wd_log "tier 1 rejoin: $REASON (bad=$bad)"
+        rejoin
+        tier1=1
+    fi
+    n=$(backoff_n)
+    mult=$(backoff_mult "$n")
+    if [ "$gone" -ge $((GONE * mult)) ] || [ "$bad" -ge $((T3 * mult)) ]; then
+        tier3 "$n"
+        # A step that reaches here either skipped (inert) or the reboot is
+        # pending; do not repeat it on the next pass.
+        bad=0; gone=0
+        save_state
+        return 0
+    fi
+    if [ "$tier1" = 0 ]; then
+        if [ "$bad" = "$T2A" ]; then
+            tier2a
+        elif [ "$bad" = "$T2B" ]; then
+            wd_log "tier 2b rejoin: $REASON (bad=$bad)"
+            rejoin
+        fi
+    fi
+    save_state
+}
+
+status() {
+    load_state
+    if inert; then
+        echo "state: inert ($INERT_WHY)"
+    else
+        echo "state: active"
+    fi
+    echo "bad=$bad gone=$gone healthy=$healthy rx=$rx backoff=$(backoff_n)"
+}
+
+run() {
+    local sp=
+    trap 'kill $sp 2>/dev/null; exit 0' TERM INT
+    while :; do
+        step
+        # Waiting on a background sleep lets TERM end the loop at once.
+        sleep "$INTERVAL" &
+        sp=$!
+        wait "$sp"
+    done
+}
+
+case "$1" in
+    run) run ;;
+    step) step ;;
+    status) status ;;
+    *) echo "Usage: $0 {run|step|status}"; exit 1 ;;
+esac

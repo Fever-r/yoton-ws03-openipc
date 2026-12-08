@@ -1,0 +1,72 @@
+#!/bin/sh
+# WS03 claim shell, selected via /etc/passwd. Keep the gate in place after
+# claim so resetting shadow never leaves a passwordless general-purpose shell.
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+. /usr/lib/ws03/claim-common.sh
+
+read_password() {
+	printf '%s' "$1" >&2
+	IFS= read -rs answer
+	r=$?
+	printf '\n' >&2
+	return "$r"
+}
+
+# Upgrades from older claimed images have no recoverable ONVIF password.
+# Only accept the current root password, and never pass it in argv or env.
+if [ "$1" = --sync-onvif ]; then
+	[ "$#" = 1 ] && [ -t 0 ] && ws03_claimed || exit 1
+	read_password 'Current root password: ' || exit 1
+	(
+		flock -x 9 || exit 1
+		h=$(ws03_root_field) || exit 1
+		printf '%s\n' "$answer" | /usr/lib/ws03/check-password &&
+			[ "$(ws03_root_field)" = "$h" ] &&
+			ws03_onvif_credentials "$answer" "$h"
+	) 9>"$WS03_CLAIM_LOCK" || { echo 'ONVIF password was not updated.' >&2; exit 1; }
+	unset answer
+	ws03_start_claimed_services
+	exit 0
+fi
+
+if ws03_claimed; then
+	[ "$1" = "-c" ] && exec /bin/sh "$@"
+	exec /bin/sh -l "$@"
+fi
+
+if [ "$1" = "-c" ] || [ ! -t 0 ]; then
+	echo 'This camera is unclaimed. Use the setup page or an interactive login.' >&2
+	exit 1
+fi
+
+# If an image is assembled with Majestic, defer to its own EULA/password
+# flow rather than offering an alternate path around it. WS03 ov7 ships none.
+if [ -s /usr/share/openipc/eula/eula.en.txt ]; then
+	echo 'Use the browser setup page to accept the streaming software license and claim.' >&2
+	exit 1
+fi
+
+echo 'Choose an 8–63 character printable ASCII root password.'
+for attempt in 1 2 3; do
+	read_password 'New root password: ' || exit 1
+	pw=$answer
+	read_password 'Confirm root password: ' || exit 1
+	if [ "$pw" != "$answer" ] || ! ws03_valid_password "$pw"; then
+		echo 'Passwords must match and be 8–63 printable ASCII characters.' >&2
+		continue
+	fi
+	(
+		flock -x 9 || exit 1
+		ws03_commit_password "$pw" || exit 1
+		rm -f /tmp/ws03_claim_pending /etc/ws03_pairing
+	) 9>"$WS03_CLAIM_LOCK" || {
+		echo 'Claim did not complete. If the camera was just claimed elsewhere, reconnect.' >&2
+		exit 1
+	}
+	unset pw answer
+	ws03_start_claimed_services
+	echo 'Camera claimed. Use the root password for WebUI, RTSP and ONVIF.'
+	exec /bin/sh -l
+done
+sleep 1
+exit 1

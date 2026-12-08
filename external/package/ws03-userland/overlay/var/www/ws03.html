@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenIPC · Yoton WS03 (AK3918AV130)</title>
+<style>
+:root{--bg:#0f1419;--card:#182028;--bd:#283442;--fg:#e6edf3;--mut:#8b949e;--acc:#2f81f7;--ok:#2ea043;--warn:#d29922;--err:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:12px 18px;background:var(--card);border-bottom:1px solid var(--bd);gap:10px}
+h1{font-size:16px;margin:0;font-weight:600}
+.badge{padding:3px 8px;border-radius:99px;font-size:12px;background:#212c38;border:1px solid var(--bd)}
+.badge.ok{border-color:var(--ok);color:#56d364}.badge.err{border-color:var(--err);color:#ffa198}
+main{max-width:1280px;margin:0 auto;padding:14px;display:grid;grid-template-columns:1.25fr 1fr;gap:14px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px;margin-bottom:14px}
+.card h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
+.preview-box{position:relative;background:#070a0d;border-radius:8px;overflow:hidden;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;border:1px solid var(--bd)}
+.preview-box img{width:100%;height:100%;object-fit:contain}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+button,select,input[type=number],input[type=text],input[type=time]{background:#0f1419;color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font-size:13px}
+button{cursor:pointer;font-weight:500}button:hover{border-color:var(--acc)}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button.warn{border-color:var(--err);color:#ffa198}
+.dpad{display:grid;grid-template-columns:repeat(3,54px);gap:6px;justify-content:center;margin:8px 0}
+.dpad button{height:44px;font-size:16px}
+.sl{display:grid;grid-template-columns:115px 1fr 44px;gap:8px;align-items:center;margin:6px 0}
+input[type=range]{width:100%}
+details{margin:6px 0;border-top:1px solid var(--bd);padding-top:6px}
+summary{cursor:pointer;font-size:12px;color:var(--mut);margin:2px 0 6px}
+.gr{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
+@media(max-width:520px){.gr{grid-template-columns:1fr}}
+.nv small{color:var(--mut)}
+code{background:#0b0f14;padding:3px 7px;border-radius:5px;border:1px solid var(--bd);font-size:12px;user-select:all}
+.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px}
+.kv div{background:#11171e;padding:8px 10px;border-radius:6px;border:1px solid var(--bd)}
+.kv span{display:block;font-size:11px;color:var(--mut)}.kv b{font-size:14px}
+#toast{position:fixed;bottom:14px;right:14px;background:#1f2937;border:1px solid var(--acc);padding:8px 14px;border-radius:8px;display:none;z-index:99}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>OpenIPC · Yoton WS03 <span style="color:var(--mut);font-weight:400">(Anyka AK3918AV130)</span></h1>
+  </div>
+  <div class="row" style="margin:0">
+    <span id="st_badge" class="badge">Connecting…</span>
+    <span id="night_badge" class="badge">Mode: —</span>
+    <a href="wifi.html"><button style="font-size:12px;padding:4px 10px">Wi-Fi</button></a>
+    <a href="/cgi-bin/ws03/licenses.cgi" target="_blank" rel="noopener"><button style="font-size:12px;padding:4px 10px">Licenses</button></a>
+    <label style="font-size:12px;color:var(--mut)"><input type="checkbox" id="persist_chk" checked> Save changes to /etc/ws03.conf</label>
+  </div>
+</header>
+
+<main>
+  <div>
+    <div class="card">
+      <h2>Live Preview (640×360 Sub-Channel Snapshot) &amp; RTSP Endpoints</h2>
+      <div class="preview-box"><img id="snap_img" alt="Camera snapshot"></div>
+      <div class="row">
+        <button class="pri" onclick="refreshSnap()">Refresh Now</button>
+        <label>Auto: <select id="snap_iv" onchange="setSnapTimer()"><option value="0" selected>Paused</option><option value="1000">1.0 s</option><option value="2000">2.0 s</option><option value="5000">5.0 s</option></select></label>
+        <a id="dl_snap" href="/cgi-bin/ws03/snap.cgi" download="ws03_snap.jpg"><button type="button">Download JPEG</button></a>
+      </div>
+      <div style="font-size:12px;color:var(--mut);margin-top:6px">
+        Main (2304×1296 H.264 L5.0): <code id="url_main">rtsp://…:554/</code><br>
+        Sub (640×360 H.264 L3.1): <code id="url_sub" style="margin-top:4px;display:inline-block">rtsp://…:554/sub</code><br>
+        ONVIF Device Service: <code id="url_onvif" style="margin-top:4px;display:inline-block">http://…:8000/onvif/device_service</code><br>
+        Sign in to RTSP and ONVIF as <code>root</code> with the camera password. Use these endpoints on a trusted network only.
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>PTZ Motor Control (Pan / Tilt)</h2>
+      <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-around">
+        <div class="dpad">
+          <button onmousedown="ptzCont(-1,1)" onmouseup="ptzStop()" ontouchstart="ptzCont(-1,1)" ontouchend="ptzStop()">↖</button>
+          <button onmousedown="ptzCont(0,1)" onmouseup="ptzStop()" ontouchstart="ptzCont(0,1)" ontouchend="ptzStop()">▲</button>
+          <button onmousedown="ptzCont(1,1)" onmouseup="ptzStop()" ontouchstart="ptzCont(1,1)" ontouchend="ptzStop()">↗</button>
+          <button onmousedown="ptzCont(-1,0)" onmouseup="ptzStop()" ontouchstart="ptzCont(-1,0)" ontouchend="ptzStop()">◀</button>
+          <button class="warn" onclick="ptzStop()">■</button>
+          <button onmousedown="ptzCont(1,0)" onmouseup="ptzStop()" ontouchstart="ptzCont(1,0)" ontouchend="ptzStop()">▶</button>
+          <button onmousedown="ptzCont(-1,-1)" onmouseup="ptzStop()" ontouchstart="ptzCont(-1,-1)" ontouchend="ptzStop()">↙</button>
+          <button onmousedown="ptzCont(0,-1)" onmouseup="ptzStop()" ontouchstart="ptzCont(0,-1)" ontouchend="ptzStop()">▼</button>
+          <button onmousedown="ptzCont(1,-1)" onmouseup="ptzStop()" ontouchstart="ptzCont(1,-1)" ontouchend="ptzStop()">↘</button>
+        </div>
+        <div style="flex:1;min-width:210px">
+          <div style="font-size:12px;color:var(--mut)" id="ptz_pos">Position: —</div>
+          <div class="sl"><span>Speed (Hz)</span><input type="range" id="ptz_spd" min="100" max="800" step="50" value="400" oninput="ptz_spd_v.textContent=this.value"><b id="ptz_spd_v">400</b></div>
+          <div class="row">
+            <button onclick="ptzStep(-120,0)">Step ◀</button>
+            <button onclick="ptzStep(120,0)">Step ▶</button>
+            <button onclick="ptzStep(0,60)">Step ▲</button>
+            <button onclick="ptzStep(0,-60)">Step ▼</button>
+            <button onclick="api('/cgi-bin/ws03/ptz.cgi?op=home')">Home / Calibrate</button>
+          </div>
+          <div class="row">
+            <select id="preset_sel"><option value="0">Preset 0</option><option value="1">Preset 1</option><option value="2">Preset 2</option><option value="3">Preset 3</option><option value="4">Preset 4</option><option value="5">Preset 5</option><option value="6">Preset 6</option><option value="7">Preset 7</option></select>
+            <button class="pri" onclick="api('/cgi-bin/ws03/ptz.cgi?op=preset&a=goto&n='+preset_sel.value)">Go</button>
+            <button onclick="api('/cgi-bin/ws03/ptz.cgi?op=preset&a=save&n='+preset_sel.value)">Save Current</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Hardware &amp; System Telemetry</h2>
+      <div class="kv" id="hw_kv">
+        <div><span>Uptime</span><b id="hw_up">—</b></div>
+        <div><span>MemAvailable</span><b id="hw_mem">—</b></div>
+        <div><span>/tmp Shmem</span><b id="hw_shm">—</b></div>
+        <div><span>Wi-Fi RSSI</span><b id="hw_rssi">—</b></div>
+        <div><span>SARADC (0/1/2)</span><b id="hw_adc">—</b></div>
+        <div><span>SD Storage</span><b id="hw_sd">—</b></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button onclick="loadStatus(true)">Refresh Hardware Sensors</button>
+        <button onclick="api('/cgi-bin/ws03/sd.cgi?op=snap')">Save Snapshot to SD</button>
+        <button onclick="api('/cgi-bin/ws03/sd.cgi?op=start&mode=snap&iv=10')">Start SD Timelapse (10s)</button>
+        <button onclick="api('/cgi-bin/ws03/sd.cgi?op=stop')">Stop SD Rec</button>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <div class="card nv">
+      <h2>Day / Night, IR-Cut &amp; Orientation</h2>
+      <div class="kv" id="nv_kv">
+        <div><span>State</span><b id="nv_state">—</b></div>
+        <div><span>Source</span><b id="nv_source">—</b></div>
+        <div><span>Exposure Spent</span><b id="nv_exp">—</b></div>
+        <div><span>Non-IR Blocks</span><b id="nv_nonir">—</b></div>
+        <div><span>Bin-9 R/G · B/G</span><b id="nv_b9">—</b></div>
+        <div><span>Bin-9 Distance</span><b id="nv_b9d">—</b></div>
+        <div><span>IR Fingerprint R/G · B/G</span><b id="nv_fp">—</b></div>
+        <div><span>Fingerprint Age</span><b id="nv_fpage">—</b></div>
+        <div><span>Flips /1h · Penalty</span><b id="nv_flips">—</b></div>
+        <div><span>IR-Cut Wear D/N</span><b id="nv_wear">—</b></div>
+        <div><span>Auto Window</span><b id="nv_window">—</b></div>
+        <div><span>Fail-safe Count</span><b id="nv_failsafe">—</b></div>
+      </div>
+
+      <div class="row" style="margin-top:10px">
+        <button class="pri" onclick="nvCmd('on')">Night On</button>
+        <button onclick="nvCmd('off')">Day (Off)</button>
+        <button onclick="nvCmd('auto')">Auto</button>
+        <button onclick="nvCmd('toggle')">Toggle</button>
+        <button onclick="nvCmd('ircut')">Toggle IR-Cut (manual)</button>
+        <button onclick="nvCmd('light')">Toggle IR LED (manual)</button>
+        <button class="pri" onclick="nvLearn()">Learn IR Fingerprint (Save)</button>
+        <a href="/cgi-bin/ws03/metrics.cgi" target="_blank" rel="noopener"><button type="button">Open /metrics</button></a>
+      </div>
+      <div style="font-size:11px;color:var(--mut);margin:4px 0 6px">
+        The firmware never cuts the IR LEDs to measure light: day comes back from colour, not from a
+        lamp-down test. Automatic IR LED on/off with day/night stays on. <b>Learn</b> samples the IR-only
+        fingerprint (night mode + IR LEDs on, scene dark) and saves both values to /etc/ws03.conf.
+      </div>
+
+      <div class="row">
+        <label style="font-size:12px"><input type="checkbox" id="nv_persist" checked onchange="document.getElementById('persist_chk').checked=this.checked"> Save to /etc/ws03.conf</label>
+        <span style="font-size:11px;color:var(--mut)">unchecked = live test only</span>
+      </div>
+
+      <details open>
+        <summary>Core mode</summary>
+        <div class="gr">
+          <label>Night Mode<br>
+            <select id="ctl_night_mode" onchange="setParam('night.mode',this.value)" style="width:100%">
+              <option value="auto">Auto (picture)</option>
+              <option value="day">Force Day (Colour)</option>
+              <option value="night">Force Night (Mono + IR)</option>
+              <option value="night_no_ir">Night Mono (IR LEDs Off)</option>
+            </select>
+          </label>
+          <label>IR Ring LED<br>
+            <select id="ctl_ir_led" onchange="setParam('ir.led',this.value)" style="width:100%">
+              <option value="auto">Auto (day/night)</option>
+              <option value="on">Force ON</option>
+              <option value="off">Force OFF</option>
+            </select>
+          </label>
+          <label>Auto Switch By<br>
+            <select id="ctl_nv_switch" onchange="setParam('night.switch_by',this.value)" style="width:100%">
+              <option value="picture">Picture (exposure spent)</option>
+              <option value="picture_near_sun">Picture near dawn/dusk (sun)</option>
+              <option value="picture_near_clock">Picture near set times</option>
+              <option value="gain">Picture (absolute gain, legacy)</option>
+              <option value="sun">Sun elevation</option>
+              <option value="clock">Clock (set times)</option>
+              <option value="gpio">GPIO photocell</option>
+              <option value="adc">ADC photocell</option>
+              <option value="manual">Manual only</option>
+            </select>
+          </label>
+          <label>Night &rarr; Day Source<br>
+            <select id="ctl_nv_daysrc" onchange="setParam('night.day_source',this.value)" style="width:100%">
+              <option value="color">Colour blocks vs IR fingerprint</option>
+              <option value="color_or_exp">Colour or exposure</option>
+              <option value="exp">Exposure only</option>
+            </select>
+          </label>
+          <label>Fail-safe Direction<br>
+            <select id="ctl_nv_failsafe" onchange="setParam('night.fail_safe',this.value)" style="width:100%">
+              <option value="night">Stay Night (keep IR on)</option>
+              <option value="day">Go Day</option>
+            </select>
+          </label>
+          <label style="font-size:12px;align-self:end"><input type="checkbox" id="ctl_nv_gray" onchange="setParam('night.color_to_gray',this.checked?1:0)"> Desaturate night picture</label>
+          <label style="font-size:12px;align-self:end"><input type="checkbox" id="ctl_flip" onchange="setParam('isp.flip',this.checked?1:0)"> Vertical Flip</label>
+          <label style="font-size:12px;align-self:end"><input type="checkbox" id="ctl_mirror" onchange="setParam('isp.mirror',this.checked?1:0)"> Horizontal Mirror</label>
+        </div>
+      </details>
+
+      <details open>
+        <summary>Picture thresholds</summary>
+        <div class="sl"><span>Night at % exp</span><input type="range" id="ctl_nv_exp" min="1" max="100" step="1" value="55" onchange="setParam('night.exp_pct',this.value)" oninput="v_nvexp.textContent=this.value"><b id="v_nvexp">55</b></div>
+        <label style="font-size:12px"><input type="checkbox" id="ctl_nv_relative" onchange="setParam('night.use_relative_exp',this.checked?1:0)"> Relative exposure-spent thresholds (recommended)</label>
+        <div class="sl"><span>Night Trigger</span><input type="range" id="ctl_ntrig" min="1200" max="8000" step="100" value="5000" onchange="setParam('night.trigger_hw_exp',this.value)" oninput="v_ntrig.textContent=this.value"><b id="v_ntrig">5000</b></div>
+        <div class="sl"><span>Day Return</span><input type="range" id="ctl_dtrig" min="200" max="4500" step="50" value="2500" onchange="setParam('night.day_hw_exp',this.value)" oninput="v_dtrig.textContent=this.value"><b id="v_dtrig">2500</b></div>
+        <div class="sl"><span>Day at % blocks</span><input type="range" id="ctl_nv_cdaypct" min="0" max="100" step="1" value="35" onchange="setParam('night.color_day_pct',this.value)" oninput="v_cdaypct.textContent=this.value"><b id="v_cdaypct">35</b></div>
+        <div class="gr">
+          <label>Block distance (0-1.000)<br><input type="text" inputmode="decimal" id="ctl_nv_cdist" onchange="setParam('night.color_block_dist',this.value)" style="width:100%"></label>
+          <label>IR fingerprint R/G<br><input type="text" inputmode="decimal" id="ctl_nv_fprg" onchange="setParam('night.ir_fp_rg',this.value)" style="width:100%"></label>
+          <label>IR fingerprint B/G<br><input type="text" inputmode="decimal" id="ctl_nv_fpbg" onchange="setParam('night.ir_fp_bg',this.value)" style="width:100%"></label>
+        </div>
+      </details>
+
+      <details>
+        <summary>Timing</summary>
+        <div class="gr">
+          <label>Day&rarr;Night delay (s)<br><input type="number" min="0" max="86400" id="ctl_nv_nightdelay" onchange="setParam('night.auto_night_delay',this.value)" style="width:100%"></label>
+          <label>Night&rarr;Day delay (s)<br><input type="number" min="0" max="86400" id="ctl_nv_daydelay" onchange="setParam('night.auto_day_delay',this.value)" style="width:100%"></label>
+          <label>Post-switch lock (ms)<br><input type="number" min="0" max="3600000" step="1000" id="ctl_nv_lock" onchange="setParam('night.lock_ms',this.value)" style="width:100%"></label>
+          <label>IR-cut settle (ms)<br><input type="number" min="0" max="5000" step="50" id="ctl_nv_trans" onchange="setParam('night.transition_ms',this.value)" style="width:100%"></label>
+          <label>Evaluate every (s)<br><input type="number" min="1" max="3600" id="ctl_nv_mon" onchange="setParam('night.monitor_delay',this.value)" style="width:100%"></label>
+        </div>
+      </details>
+
+      <details>
+        <summary>Schedule &amp; sun</summary>
+        <div class="gr">
+          <label>Night from (HH:MM)<br><input type="time" id="ctl_nv_nfrom" onchange="setParam('night.night_from',this.value)" style="width:100%"></label>
+          <label>Day from (HH:MM)<br><input type="time" id="ctl_nv_dfrom" onchange="setParam('night.day_from',this.value)" style="width:100%"></label>
+          <label>Window (min, &plusmn; dawn/dusk)<br><input type="number" min="0" max="720" id="ctl_nv_window" onchange="setParam('night.window_minutes',this.value)" style="width:100%"></label>
+          <label>Latitude (deg)<br><input type="text" inputmode="decimal" id="ctl_nv_lat" onchange="setParam('night.lat',this.value)" style="width:100%"></label>
+          <label>Longitude (deg)<br><input type="text" inputmode="decimal" id="ctl_nv_lon" onchange="setParam('night.lon',this.value)" style="width:100%"></label>
+          <label>Sun night angle (deg)<br><input type="text" inputmode="decimal" id="ctl_nv_sunna" onchange="setParam('night.sun_night_angle',this.value)" style="width:100%"></label>
+          <label>Sun day angle (deg)<br><input type="text" inputmode="decimal" id="ctl_nv_sunda" onchange="setParam('night.sun_day_angle',this.value)" style="width:100%"></label>
+        </div>
+      </details>
+
+      <details>
+        <summary>Modded-board sensor (stock WS03: leave off)</summary>
+        <div class="gr">
+          <label>Photocell GPIO (-1 = none)<br><input type="number" min="-1" max="255" id="ctl_nv_sgpio" onchange="setParam('night.sensor_gpio',this.value)" style="width:100%"></label>
+          <label style="font-size:12px;align-self:end"><input type="checkbox" id="ctl_nv_sinv" onchange="setParam('night.sensor_invert',this.checked?1:0)"> Active-low (invert)</label>
+          <label>ADC channel (0-2)<br>
+            <select id="ctl_nv_adcch" onchange="setParam('night.adc_channel',this.value)" style="width:100%">
+              <option value="0">0</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+            </select>
+          </label>
+          <label>ADC min threshold (day)<br><input type="number" min="0" max="65535" id="ctl_nv_minth" onchange="setParam('night.min_threshold',this.value)" style="width:100%"></label>
+          <label>ADC max threshold (night)<br><input type="number" min="0" max="65535" id="ctl_nv_maxth" onchange="setParam('night.max_threshold',this.value)" style="width:100%"></label>
+        </div>
+        <div style="font-size:11px;color:var(--mut);margin-top:4px">
+          Only for boards with a fitted light sensor. The stock WS03 IR ring has none: leave
+          <code>night.sensor_gpio</code> at -1 and the ADC unused, or the policy fails safe to night.
+        </div>
+      </details>
+    </div>
+
+    <div class="card">
+      <h2>ISP Image &amp; White Balance</h2>
+      <div class="sl"><span>Brightness</span><input type="range" id="ctl_bri" min="-50" max="50" value="0" onchange="setParam('isp.brightness',this.value)" oninput="v_bri.textContent=this.value"><b id="v_bri">0</b></div>
+      <div class="sl"><span>Contrast</span><input type="range" id="ctl_con" min="-50" max="50" value="0" onchange="setParam('isp.contrast',this.value)" oninput="v_con.textContent=this.value"><b id="v_con">0</b></div>
+      <div class="sl"><span>Saturation</span><input type="range" id="ctl_sat" min="-50" max="50" value="0" onchange="setParam('isp.saturation',this.value)" oninput="v_sat.textContent=this.value"><b id="v_sat">0</b></div>
+      <div class="sl"><span>Sharpness</span><input type="range" id="ctl_shp" min="-50" max="50" value="0" onchange="setParam('isp.sharpness',this.value)" oninput="v_shp.textContent=this.value"><b id="v_shp">0</b></div>
+      <div class="sl"><span>AE Exp Max</span><input type="range" id="ctl_emax" min="500" max="3992" step="1" value="1325" onchange="setParam('ae.exp_max',this.value)" oninput="v_emax.textContent=this.value"><b id="v_emax">1325</b></div>
+      <div class="row">
+        <label>White Balance:
+          <select id="ctl_wb" onchange="setParam('wb.mode',this.value)">
+            <option value="auto">Auto (Sensor Calibration)</option>
+            <option value="manual">Manual RGB Gains</option>
+          </select>
+        </label>
+        <button onclick="api('/cgi-bin/ws03/cfg.cgi?op=apply')">Re-Apply Saved</button>
+        <button class="warn" onclick="if(confirm('Reset all saved ISP/WS03 settings to defaults?'))api('/cgi-bin/ws03/cfg.cgi?op=reset')">Reset Defaults</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Audio (Mic &amp; Speaker) &amp; Status LEDs</h2>
+      <div class="row">
+        <label>RTSP Mic Codec:
+          <select id="ctl_acodec" onchange="setParam('audio.codec',this.value)">
+            <option value="pcmu">G.711 μ-law (PCMU)</option>
+            <option value="pcma">G.711 A-law (PCMA)</option>
+            <option value="l16">PCM 16-bit (L16)</option>
+            <option value="off">Disabled</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="ctl_amute" onchange="setParam('audio.mute',this.checked?1:0)"> Mute Mic</label>
+      </div>
+      <div class="sl"><span>Mic Gain (dB)</span><input type="range" id="ctl_again" min="-20" max="20" value="0" onchange="setParam('audio.gain',this.value)" oninput="v_again.textContent=this.value"><b id="v_again">0</b></div>
+      <div class="row">
+        <button class="pri" onclick="api('/cgi-bin/ws03/audio.cgi?op=tone&f=880&ms=400&vol=0')">Play 880 Hz Test Chime</button>
+        <button onclick="api('/cgi-bin/ws03/audio.cgi?op=amp&state=off')">Mute Speaker Amp</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--bd);margin:10px 0">
+      <div class="row">
+        <button onclick="api('/cgi-bin/ws03/led.cgi?op=set&which=a&state=toggle')">Toggle Blue Ring LED (68)</button>
+        <button onclick="api('/cgi-bin/ws03/led.cgi?op=set&which=b&state=toggle')">Toggle LED B (69)</button>
+        <label><input type="checkbox" id="ctl_stealth" onchange="api('/cgi-bin/ws03/led.cgi?op=stealth&v='+(this.checked?1:0))"> Stealth Mode (All Status LEDs Off)</label>
+      </div>
+    </div>
+  </div>
+</main>
+<footer style="max-width:1280px;margin:0 auto;padding:0 14px 18px;font-size:12px;color:var(--mut)">
+  Software licences, copyright notices and the two non-open-source components:
+  <a href="/cgi-bin/ws03/licenses.cgi" target="_blank" rel="noopener" style="color:var(--acc)">Licenses</a>.
+  The ONVIF servers are GPL-3.0; their source and this image's build configuration ship with the release.
+</footer>
+<div id="toast"></div>
+
+<script>
+let snapTimer=null, statusTimer=null, CSRF='';
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',2200);}
+// Every state change is a POST that carries the token this panel handed out (see cgi.sh); reads
+// stay GET. The token is fetched from token.cgi with the page's own Basic auth and kept in memory.
+async function getToken(fresh){
+  if(CSRF&&!fresh)return CSRF;
+  try{
+    const r=await fetch('/cgi-bin/ws03/token.cgi',{cache:'no-store'});
+    const j=await r.json();
+    if(j&&j.ok)CSRF=j.token||'';
+  }catch(e){}
+  return CSRF;
+}
+async function sendPost(u,fresh){
+  const t=await getToken(!!fresh);
+  const sep=u.indexOf('?')<0?'?':'&';
+  return fetch(u+sep+'csrf='+encodeURIComponent(t),{method:'POST',cache:'no-store'});
+}
+async function api(u){
+  try{
+    let r=await sendPost(u);
+    if(r.status===403)r=await sendPost(u,true);   // token rotated after a reboot: fetch once more
+    const j=await r.json();
+    toast(j.ok!==false?'OK':('Error: '+(j.err||j.out||'failed')));
+    setTimeout(()=>loadStatus(false),250);
+    return j;
+  }catch(e){toast('Request failed');}
+}
+function setParam(k,v){
+  const sv=document.getElementById('persist_chk').checked?'&save=1':'';
+  api('/cgi-bin/ws03/set.cgi?k='+encodeURIComponent(k)+'&v='+encodeURIComponent(v)+sv);
+}
+// Night-vision quick actions: every one is a POST+CSRF through api(); the CGI re-checks the op.
+function nvCmd(op){api('/cgi-bin/ws03/night.cgi?op='+encodeURIComponent(op));}
+function nvLearn(){
+  if(!confirm('Learn the IR-colour fingerprint now?\n\nNight mode must already be on with the IR LEDs on, and the scene should be IR-only (dark). It samples for about 2.5 s, then both values are saved to /etc/ws03.conf.'))return;
+  toast('Sampling IR fingerprint…');
+  api('/cgi-bin/ws03/night.cgi?op=learn&save=1');
+}
+function refreshSnap(){
+  document.getElementById('snap_img').src='/cgi-bin/ws03/snap.cgi?ts='+Date.now();
+}
+function setSnapTimer(){
+  if(snapTimer)clearInterval(snapTimer);
+  snapTimer=null;
+  if(document.hidden)return;                 // a hidden tab encodes nothing
+  const iv=parseInt(document.getElementById('snap_iv').value,10);
+  if(iv>0)snapTimer=setInterval(refreshSnap,iv);
+}
+function ptzCont(x,y){
+  const s=document.getElementById('ptz_spd').value;
+  sendPost(`/cgi-bin/ws03/ptz.cgi?op=cont&x=${x}&y=${y}&s=${s}&t=2500`);
+}
+function ptzStop(){sendPost('/cgi-bin/ws03/ptz.cgi?op=stop').then(()=>loadStatus(false));}
+function ptzStep(x,y){
+  const s=document.getElementById('ptz_spd').value;
+  api(`/cgi-bin/ws03/ptz.cgi?op=move&x=${x}&y=${y}&s=${s}`);
+}
+function el(id){return document.getElementById(id);}
+function setVal(id,val){const e=el(id);if(!e||val===undefined||val===null)return;if(document.activeElement!==e)e.value=String(val);}
+function setChk(id,val){const e=el(id);if(!e)return;e.checked=(val===1||val==='1'||val===true);}
+function setTxt(id,val){const e=el(id);if(e)e.textContent=(val===undefined||val===null)?'—':String(val);}
+function pctTxt(v){return (v===undefined||v===null)?'—':v+' %';}
+function pairTxt(a,b){return (a===undefined||a===null||b===undefined||b===null)?'—':a+' · '+b;}
+function setSl(id,vid,val){if(val===undefined||val===null)return;const e=el(id);if(!e)return;if(document.activeElement!==e){e.value=val;const b=el(vid);if(b)b.textContent=val;}}
+async function loadStatus(withHw){
+  try{
+    const r=await fetch('/cgi-bin/ws03/status.cgi'+(withHw?'?hw=1':''),{cache:'no-store'});
+    const s=await r.json();
+    const b=document.getElementById('st_badge');
+    b.textContent=s.ok?('Online · '+(s.ip||location.hostname)):'Streamer Offline';
+    b.className='badge '+(s.ok?'ok':'err');
+    const host=s.ip||location.hostname;
+    document.getElementById('url_main').textContent=`rtsp://${host}:554/`;
+    document.getElementById('url_sub').textContent=`rtsp://${host}:554/sub`;
+    document.getElementById('url_onvif').textContent=`http://${host}:8000/onvif/device_service`;
+    if(s.ctl){
+      const c=s.ctl;
+      setTxt('night_badge','State: '+(c['night.state']||'—'));
+      if(c['night.mode'])setVal('ctl_night_mode',c['night.mode']);
+      if(c['ir.led'])setVal('ctl_ir_led',c['ir.led']);
+      if(c['wb.mode'])setVal('ctl_wb',c['wb.mode']);
+      if(c['audio.codec'])setVal('ctl_acodec',c['audio.codec']);
+      if(c['night.switch_by'])setVal('ctl_nv_switch',c['night.switch_by']);
+      if(c['night.day_source'])setVal('ctl_nv_daysrc',c['night.day_source']);
+      if(c['night.fail_safe'])setVal('ctl_nv_failsafe',c['night.fail_safe']);
+      if(c['night.adc_channel']!==undefined)setVal('ctl_nv_adcch',c['night.adc_channel']);
+      setChk('ctl_flip',c['isp.flip']);
+      setChk('ctl_mirror',c['isp.mirror']);
+      setChk('ctl_amute',c['audio.mute']);
+      setChk('ctl_nv_gray',c['night.color_to_gray']);
+      setChk('ctl_nv_relative',c['night.use_relative_exp']);
+      setChk('ctl_nv_sinv',c['night.sensor_invert']);
+      const np=el('nv_persist');if(np&&el('persist_chk'))np.checked=el('persist_chk').checked;
+      // NV settings (sliders keep their readout in step)
+      setSl('ctl_nv_exp','v_nvexp',c['night.exp_pct']);
+      setSl('ctl_ntrig','v_ntrig',c['night.trigger_hw_exp']);
+      setSl('ctl_dtrig','v_dtrig',c['night.day_hw_exp']);
+      setSl('ctl_nv_cdaypct','v_cdaypct',c['night.color_day_pct']);
+      setVal('ctl_nv_cdist',c['night.color_block_dist']);
+      setVal('ctl_nv_fprg',c['night.ir_fp_rg']);
+      setVal('ctl_nv_fpbg',c['night.ir_fp_bg']);
+      setVal('ctl_nv_nightdelay',c['night.auto_night_delay']);
+      setVal('ctl_nv_daydelay',c['night.auto_day_delay']);
+      setVal('ctl_nv_lock',c['night.lock_ms']);
+      setVal('ctl_nv_trans',c['night.transition_ms']);
+      setVal('ctl_nv_mon',c['night.monitor_delay']);
+      setVal('ctl_nv_nfrom',c['night.night_from']);
+      setVal('ctl_nv_dfrom',c['night.day_from']);
+      setVal('ctl_nv_window',c['night.window_minutes']);
+      setVal('ctl_nv_lat',c['night.lat']);
+      setVal('ctl_nv_lon',c['night.lon']);
+      setVal('ctl_nv_sunna',c['night.sun_night_angle']);
+      setVal('ctl_nv_sunda',c['night.sun_day_angle']);
+      setVal('ctl_nv_sgpio',c['night.sensor_gpio']);
+      setVal('ctl_nv_minth',c['night.min_threshold']);
+      setVal('ctl_nv_maxth',c['night.max_threshold']);
+      // NV live telemetry
+      setTxt('nv_state',c['night.state']||'—');
+      setTxt('nv_source',c['night.source']||'—');
+      setTxt('nv_exp',pctTxt(c['night.exp_spent_pct']));
+      setTxt('nv_nonir',pctTxt(c['night.non_ir_pct']));
+      setTxt('nv_b9',pairTxt(c['night.b9_rg'],c['night.b9_bg']));
+      setTxt('nv_b9d',c['night.b9_dist']);
+      setTxt('nv_fp',pairTxt(c['night.ir_fp_rg'],c['night.ir_fp_bg']));
+      setTxt('nv_fpage',c['night.fingerprint_age']===undefined||c['night.fingerprint_age']===null?'—':c['night.fingerprint_age']+' s');
+      setTxt('nv_flips',pairTxt(c['night.flips_1h'],c['night.flap_penalty']));
+      setTxt('nv_wear',pairTxt(c['night.ircut_drives_day'],c['night.ircut_drives_night']));
+      setTxt('nv_window',c['night.window_closed']===undefined||c['night.window_closed']===null?'—':(c['night.window_closed']?'closed':'open'));
+      setTxt('nv_failsafe',c['night.failsafe_total']);
+      setSl('ctl_bri','v_bri',c['isp.brightness']);
+      setSl('ctl_con','v_con',c['isp.contrast']);
+      setSl('ctl_sat','v_sat',c['isp.saturation']);
+      setSl('ctl_shp','v_shp',c['isp.sharpness']);
+      setSl('ctl_emax','v_emax',c['ae.exp_max']);
+      setSl('ctl_again','v_again',c['audio.gain']);
+    }
+    if(s.motor){
+      document.getElementById('ptz_pos').textContent=`Pan: ${s.motor.pan}/${s.motor.max_pan} · Tilt: ${s.motor.tilt}/${s.motor.max_tilt} ${s.motor.moving?'(moving)':''}`;
+    }
+    if(s.led){
+      document.getElementById('ctl_stealth').checked=!!s.led.stealth;
+    }
+    if(s.sd){
+      document.getElementById('hw_sd').textContent=s.sd.mounted?(`${s.sd.free_mb} MB free`):'Not mounted';
+    }
+    if(s.hw){
+      document.getElementById('hw_up').textContent=Math.floor(s.hw.uptime_s/60)+'m ('+s.hw.load+')';
+      document.getElementById('hw_mem').textContent=s.hw.mem_avail_kb+' / '+s.hw.mem_total_kb+' kB';
+      document.getElementById('hw_shm').textContent=s.hw.shmem_kb+' kB';
+      document.getElementById('hw_rssi').textContent=s.hw.wifi_rssi+' dBm';
+      document.getElementById('hw_adc').textContent=(s.hw.adc||[]).join(' / ');
+    }
+  }catch(e){}
+}
+// The status poll is 10 s (was 4 s): one poll is ~20 processes on a single-core ARM926, and the
+// page only needs to look alive. A hidden tab stops polling entirely and catches up on return,
+// so a background tab costs the encoder nothing (Audit B W6).
+function setStatusTimer(){
+  if(statusTimer)clearInterval(statusTimer);
+  statusTimer=null;
+  if(!document.hidden)statusTimer=setInterval(()=>loadStatus(false),10000);
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){setStatusTimer();setSnapTimer();}
+  else{loadStatus(false);setStatusTimer();setSnapTimer();}
+});
+refreshSnap();setSnapTimer();loadStatus(true);setStatusTimer();getToken();
+</script>
+</body>
+</html>

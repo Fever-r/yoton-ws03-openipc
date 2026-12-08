@@ -1,0 +1,2 @@
+obj-m := sensor_sc3336.o
+sensor_sc3336-objs := sc3336.o

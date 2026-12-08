@@ -1,0 +1,11 @@
+#!/bin/sh
+. /usr/lib/ws03/claim-common.sh
+if ! ws03_onvif_ready; then
+	printf 'Status: 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n'
+	exit 0
+fi
+case "${0##*/}" in
+	device_service|deviceio_service|events_service|media_service|media2_service|ptz_service|imaging_service)
+		exec /usr/sbin/onvif_simple_server "${0##*/}" ;;
+esac
+printf 'Status: 404 Not Found\r\nContent-Length: 0\r\n\r\n'

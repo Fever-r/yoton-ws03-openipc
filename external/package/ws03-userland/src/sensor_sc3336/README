@@ -1,0 +1,35 @@
+sensor_sc3336: GPL-2.0 driver for the SmartSens SC3336 fitted to some
+Yoton WS03 units (chip id 0xcc41 at I2C 0x30; ipcinfo says "sc3336").
+
+One built-in mode, the sensor's native 2304x1296 RAW10 over 2-lane MIPI,
+25 fps from the init list, up to 30 fps. Every register value it writes is
+in this source: the OpenIPC/openingenic T31 sc3336.c init list (version
+H20220303a, sc3336_regs.h), then a frame length computed in sc3336.c.
+Nominal timing from that driver: 24 MHz input, 51 MHz timing clock,
+HTS 1250, so 40800 lines/s; 30 fps is VTS 1360, 24 fps is VTS 1700.
+Exposure is limited to VTS - 8. Rates below 2 fps are rejected.
+
+The driver binds the same anyka,sensor0 DT node as sensor_sc4336 and has
+no OF autoload alias on purpose: the board loader (anyka-board.sh) loads
+exactly one sensor module, chosen from the detected sensor name. ak_rtsp
+reads which module is loaded and uses 40800 lines/s for this one.
+
+Built here, in the WS03 userland package, against this build's own kernel
+tree (output/build/linux-custom), so the module's vermagic is the one the
+image's kernel reports and it loads with modprobe.
+
+Files: sc3336.c, sc3336_ae.h, sc3336_i2c.h, sc3336_regs.h, Kbuild.
+ak_i2c.symvers names the one symbol ak_i2c exports rather than vmlinux
+(ak_i2c_xfer_in_irqctx); CONFIG_MODVERSIONS is off, so its CRC is 0.
+
+Licence: GPL-2.0 only. Sources, each GPL version 2: Ingenic T31 sc3336.c
+from OpenIPC/openingenic (init list, gain table, exposure split, timing
+constants, chip-id check; Copyright Ingenic Semiconductor), Anyka sc3332.c
+(driver skeleton; Copyright anyka), and this project's sensor_sc4336 (AV130
+glue). The mirror bits of 0x3221 follow the Rockchip SC4336 driver
+(Copyright Rockchip Electronics) and are unverified for this part. Their
+notices are kept in sc3336.c and sc3336_regs.h.
+
+Not shipped from a camera: no factory .ko, no ISP tuning file, no vendor
+register table. The installed module is
+/lib/modules/<kver>/anyka/sensor_sc3336.ko.

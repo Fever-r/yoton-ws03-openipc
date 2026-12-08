@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yoton WS03 - set up</title>
+<!--
+  The one-time setup page. Served ONLY while root has no password hash in
+  /etc/shadow (S85ws03httpd serves /var/www/claim with no auth in that state).
+  On the setup AP it also opens by itself: ws03-dnsd + portal.html make it the
+  phone's "sign in to network" page.
+
+  Owner check: posting the form only parks the request (claim.cgi op=set). The
+  camera beeps three times and the claim completes when someone gives its reset
+  button a short press within the time shown; the page polls op=state to see
+  that happen. A stranger on the open AP can fill the form but cannot finish it.
+
+  The CSRF token is fetched first and sent in the POST body, so a page on
+  another site cannot drive the form. Network list: op=scan (cached just before
+  the AP came up). Timezone: the browser's own zone is pre-selected and mapped
+  to the POSIX TZ string the camera stores in /etc/TZ (no zoneinfo on board).
+-->
+<style>
+  :root{--bg:#0b0f14;--fg:#e6edf3;--mut:#8b949e;--bd:#26303a;--card:#121a22;
+        --acc:#2f81f7;--err:#f85149;--ok:#3fb950;--warn:#d29922}
+  *{box-sizing:border-box}
+  body{margin:0;padding:24px;background:var(--bg);color:var(--fg);
+       font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:420px;margin:0 auto}
+  h1{font-size:18px;margin:0 0 4px}
+  p.sub{color:var(--mut);margin:0 0 18px}
+  .id{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 20px}
+  .badge{display:inline-block;padding:3px 9px;border:1px solid var(--bd);border-radius:999px;
+         background:var(--card);font:600 12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
+         letter-spacing:.03em}
+  .mode{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;
+        border:1px solid var(--bd);color:var(--mut)}
+  .mode.ap{color:var(--warn);border-color:var(--warn)}
+  label{display:block;margin:14px 0 4px;color:var(--mut);font-size:12px}
+  input,select{width:100%;padding:9px 11px;font-size:14px;color:var(--fg);background:var(--card);
+        border:1px solid var(--bd);border-radius:6px}
+  button{width:100%;margin-top:20px;padding:10px;font-size:14px;font-weight:600;
+         color:#fff;background:var(--acc);border:0;border-radius:6px;cursor:pointer}
+  button:disabled{opacity:.55;cursor:default}
+  #msg{margin-top:14px;min-height:20px;font-size:13px}
+  .ok{color:var(--ok)} .err{color:var(--err)} .warn{color:var(--warn)}
+  .hint{color:var(--mut);font-size:12px;margin:2px 0 0}
+  fieldset{margin:22px 0 0;padding:12px 14px 12px;border:1px solid var(--bd);border-radius:8px;
+           background:var(--card)}
+  fieldset.hot{border-color:var(--warn);box-shadow:0 0 0 1px rgba(210,153,34,.25)}
+  fieldset input,fieldset select{background:var(--bg)}
+  legend{padding:0 6px;color:var(--mut);font-size:12px}
+  .seg{display:flex;border:1px solid var(--bd);border-radius:6px;overflow:hidden}
+  .seg label{flex:1;margin:0;text-align:center;padding:8px 4px;cursor:pointer;color:var(--fg);
+             font-size:13px;background:var(--bg)}
+  .seg input{position:absolute;opacity:0;width:1px;height:1px}
+  .seg label:has(input:checked){background:var(--acc);color:#fff}
+  .seg label.on{background:var(--acc);color:#fff}
+  #tap{display:none;margin-top:20px;padding:18px 16px;border:1px solid var(--warn);border-radius:10px;
+       background:rgba(210,153,34,.08);text-align:center}
+  #tap h2{margin:0 0 6px;font-size:17px}
+  #tap .big{font:700 34px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;margin:10px 0 6px}
+  #tap svg{display:block;margin:4px auto 8px}
+  .note{margin-top:24px;padding-top:14px;border-top:1px solid var(--bd);
+        color:var(--mut);font-size:12px}
+  .fleet{margin-top:18px;padding:12px 14px;border:1px dashed var(--bd);border-radius:8px;
+         font-size:12px;color:var(--mut)}
+  .fleet b,.fleet code{color:var(--fg)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Set up your WS03 camera</h1>
+  <p class="sub">This camera has no owner yet. Choose the password for user
+     <b>root</b>; it is the same password for this page, for SSH and for the
+     serial console.</p>
+
+  <div class="id">
+    <span class="badge" id="badge">WS03-</span>
+    <span class="mode" id="mode">checking&hellip;</span>
+  </div>
+
+  <form id="f" autocomplete="off">
+    <label for="p1">New password (8-63 characters)</label>
+    <input id="p1" type="password" minlength="8" maxlength="63" required>
+    <label for="p2">Repeat the password</label>
+    <input id="p2" type="password" minlength="8" maxlength="63" required>
+
+    <label for="name">Camera name (optional)</label>
+    <input id="name" type="text" maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}"
+           placeholder="ws03-">
+    <p class="hint">Shown on the network and in ONVIF. Leave blank for the
+       camera's own unique name.</p>
+
+    <fieldset id="wifiBox">
+      <legend>Wi-Fi network</legend>
+      <p class="hint" id="wifiHint">Leave blank to keep the current network.</p>
+      <div id="ssidPick" style="display:none">
+        <label for="ssidSel">Network</label>
+        <select id="ssidSel"></select>
+      </div>
+      <div id="ssidType">
+        <label for="ssid">Network name</label>
+        <input id="ssid" type="text" maxlength="32" autocomplete="off">
+      </div>
+      <label for="psk">Wi-Fi password (blank for an open network)</label>
+      <input id="psk" type="password" maxlength="63" autocomplete="off">
+    </fieldset>
+
+    <fieldset>
+      <legend>Mounting</legend>
+      <div class="seg" id="mountSeg">
+        <label class="on"><input type="radio" name="mount" value="upright" checked>Upright (shelf / wall)</label>
+        <label><input type="radio" name="mount" value="ceiling">Upside down (ceiling)</label>
+      </div>
+      <p class="hint">Upside down turns the picture 180&deg;. You can change it later in the panel.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Timezone</legend>
+      <select id="tz"></select>
+      <p class="hint" id="tzHint">Taken from this phone. Change it if the camera lives elsewhere.</p>
+    </fieldset>
+
+    <button id="go" type="submit">Set up the camera</button>
+  </form>
+
+  <div id="tap" role="status" aria-live="polite">
+    <svg width="64" height="64" viewBox="0 0 64 64" aria-hidden="true">
+      <circle cx="32" cy="32" r="28" fill="none" stroke="#d29922" stroke-width="3" opacity=".35"/>
+      <circle cx="32" cy="32" r="12" fill="#d29922"/>
+    </svg>
+    <h2>Now tap the button on the camera</h2>
+    <div class="hint">One short press of the reset button (less than 3 seconds).
+      The camera just beeped three times to show which one; it plays a rising
+      chime when it is yours.</div>
+    <div class="big" id="left">2:00</div>
+    <div class="hint">Nobody else can finish this without touching the camera.</div>
+  </div>
+  <div id="msg"></div>
+
+  <div class="fleet">
+    <b>Skipping Wi-Fi setup on future flashes:</b> You can edit your Wi-Fi
+    network info into <code>ws03wifi.conf</code> on the root of a FAT32 SD
+    card before first boot to join automatically without using this page.
+  </div>
+
+  <div class="note">Until you do this the camera streams video to anyone on the
+    network and has no password. After it, this page is gone and the control
+    panel asks for the password you set here.</div>
+</main>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var f = $('f'), msg = $('msg'), go = $('go'), tok = '', info = null, TTL = 120,
+      nameEl = $('name'), ssidSel = $('ssidSel'), ssidIn = $('ssid'), tzSel = $('tz');
+
+  function say(text, cls) { msg.textContent = text; msg.className = cls || ''; }
+
+  // ---- timezone: IANA name -> POSIX TZ (what musl reads from /etc/TZ) ----------------------
+  var US = ',M3.2.0,M11.1.0', EU1 = 'CET-1CEST,M3.5.0,M10.5.0/3', EU2 = 'EET-2EEST,M3.5.0/3,M10.5.0/4',
+      AU = ',M10.1.0,M4.1.0/3';
+  var TZ = [
+    ['Pacific/Honolulu', 'HST10'], ['America/Anchorage', 'AKST9AKDT' + US],
+    ['America/Los_Angeles', 'PST8PDT' + US], ['America/Vancouver', 'PST8PDT' + US],
+    ['America/Phoenix', 'MST7'], ['America/Denver', 'MST7MDT' + US], ['America/Edmonton', 'MST7MDT' + US],
+    ['America/Chicago', 'CST6CDT' + US], ['America/Winnipeg', 'CST6CDT' + US], ['America/Regina', 'CST6'],
+    ['America/Mexico_City', 'CST6'], ['America/New_York', 'EST5EDT' + US], ['America/Detroit', 'EST5EDT' + US],
+    ['America/Toronto', 'EST5EDT' + US], ['America/Bogota', '<-05>5'], ['America/Lima', '<-05>5'],
+    ['America/Halifax', 'AST4ADT' + US], ['America/Puerto_Rico', 'AST4'], ['America/Caracas', '<-04>4'],
+    ['America/Santiago', '<-04>4<-03>,M9.1.6/24,M4.1.6/24'], ['America/St_Johns', 'NST3:30NDT' + US],
+    ['America/Sao_Paulo', '<-03>3'], ['America/Argentina/Buenos_Aires', '<-03>3'],
+    ['UTC', 'UTC0'], ['Atlantic/Reykjavik', 'GMT0'],
+    ['Europe/London', 'GMT0BST,M3.5.0/1,M10.5.0'], ['Europe/Dublin', 'IST-1GMT0,M10.5.0,M3.5.0/1'],
+    ['Europe/Lisbon', 'WET0WEST,M3.5.0/1,M10.5.0'], ['Africa/Lagos', 'WAT-1'], ['Africa/Casablanca', '<+01>-1'],
+    ['Europe/Amsterdam', EU1], ['Europe/Berlin', EU1], ['Europe/Brussels', EU1], ['Europe/Budapest', EU1],
+    ['Europe/Copenhagen', EU1], ['Europe/Madrid', EU1], ['Europe/Oslo', EU1], ['Europe/Paris', EU1],
+    ['Europe/Prague', EU1], ['Europe/Rome', EU1], ['Europe/Stockholm', EU1], ['Europe/Vienna', EU1],
+    ['Europe/Warsaw', EU1], ['Europe/Zurich', EU1],
+    ['Europe/Athens', EU2], ['Europe/Bucharest', EU2], ['Europe/Helsinki', EU2], ['Europe/Kyiv', EU2],
+    ['Europe/Sofia', EU2], ['Africa/Cairo', 'EET-2EEST,M4.5.5/0,M10.5.4/24'], ['Africa/Johannesburg', 'SAST-2'],
+    ['Asia/Jerusalem', 'IST-2IDT,M3.4.4/26,M10.5.0'], ['Europe/Istanbul', '<+03>-3'], ['Europe/Moscow', 'MSK-3'],
+    ['Asia/Riyadh', '<+03>-3'], ['Africa/Nairobi', 'EAT-3'], ['Asia/Tehran', '<+0330>-3:30'],
+    ['Asia/Dubai', '<+04>-4'], ['Asia/Karachi', 'PKT-5'], ['Asia/Kolkata', 'IST-5:30'],
+    ['Asia/Kathmandu', '<+0545>-5:45'], ['Asia/Dhaka', '<+06>-6'], ['Asia/Bangkok', '<+07>-7'],
+    ['Asia/Ho_Chi_Minh', '<+07>-7'], ['Asia/Jakarta', 'WIB-7'], ['Asia/Shanghai', 'CST-8'],
+    ['Asia/Hong_Kong', 'HKT-8'], ['Asia/Taipei', 'CST-8'], ['Asia/Singapore', '<+08>-8'],
+    ['Asia/Kuala_Lumpur', '<+08>-8'], ['Asia/Manila', 'PST-8'], ['Australia/Perth', 'AWST-8'],
+    ['Asia/Seoul', 'KST-9'], ['Asia/Tokyo', 'JST-9'], ['Australia/Darwin', 'ACST-9:30'],
+    ['Australia/Adelaide', 'ACST-9:30ACDT' + AU], ['Australia/Brisbane', 'AEST-10'],
+    ['Australia/Sydney', 'AEST-10AEDT' + AU], ['Australia/Melbourne', 'AEST-10AEDT' + AU],
+    ['Pacific/Auckland', 'NZST-12NZDT,M9.5.0,M4.1.0/3']
+  ];
+  var ALIAS = {'Asia/Calcutta': 'Asia/Kolkata', 'Asia/Saigon': 'Asia/Ho_Chi_Minh',
+    'Europe/Kiev': 'Europe/Kyiv', 'America/Buenos_Aires': 'America/Argentina/Buenos_Aires',
+    'Etc/UTC': 'UTC', 'Etc/GMT': 'UTC', 'GMT': 'UTC', 'US/Eastern': 'America/New_York',
+    'US/Central': 'America/Chicago', 'US/Mountain': 'America/Denver', 'US/Pacific': 'America/Los_Angeles'};
+
+  // A fixed-offset POSIX string from the browser's own offset, for a zone not in
+  // the table (no DST rules: honest, and the user can pick a listed zone instead).
+  function fixedTz() {
+    var y = new Date().getFullYear(),
+        std = Math.max(new Date(y, 0, 1).getTimezoneOffset(), new Date(y, 6, 1).getTimezoneOffset()),
+        east = -std, s = east >= 0 ? '+' : '-', a = Math.abs(east),
+        hh = ('0' + Math.floor(a / 60)).slice(-2), mm = a % 60 ? ('0' + a % 60).slice(-2) : '';
+    var posix = '<' + s + hh + mm + '>' + (east > 0 ? '-' : '') + Math.floor(a / 60) + (mm ? ':' + mm : '');
+    return {posix: posix, label: 'UTC' + s + hh + (mm ? ':' + mm : '') + ' (fixed, no DST)'};
+  }
+
+  var here = '';
+  try { here = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+  here = ALIAS[here] || here;
+  var found = false;
+  TZ.forEach(function (z) {
+    var o = document.createElement('option');
+    o.value = z[1]; o.textContent = z[0].replace(/_/g, ' '); o.dataset.name = z[0];
+    if (z[0] === here) { o.selected = true; found = true; }
+    tzSel.appendChild(o);
+  });
+  if (!found) {
+    var fx = fixedTz(), o = document.createElement('option');
+    o.value = fx.posix; o.dataset.name = '';
+    o.textContent = (here ? here.replace(/_/g, ' ') + ' - ' : 'This phone - ') + fx.label;
+    o.selected = true;
+    tzSel.insertBefore(o, tzSel.firstChild);
+    $('tzHint').textContent = 'This phone\'s zone is not in the list; its current offset is used. ' +
+      'Pick a city instead if your area changes clocks for summer time.';
+  }
+
+  // ---- mounting segmented control (also works where :has() is missing) --------------------
+  Array.prototype.forEach.call(document.querySelectorAll('#mountSeg input'), function (r) {
+    r.addEventListener('change', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('#mountSeg label'), function (l) {
+        l.classList.toggle('on', l.querySelector('input').checked);
+      });
+    });
+  });
+
+  // ---- token, identity, network list --------------------------------------------------------
+  fetch('cgi-bin/claim.cgi?op=token', {cache: 'no-store'})
+    .then(function (r) { return r.text(); })
+    .then(function (t) {
+      t = t.trim();
+      if (!/^[0-9a-f]{32}$/.test(t)) throw new Error('token');
+      tok = t;
+    })
+    .catch(function () { go.disabled = true; say('Setup is unavailable: no CSRF token.', 'err'); });
+
+  fetch('cgi-bin/claim.cgi?op=info', {cache: 'no-store'})
+    .then(function (r) { return r.text(); })
+    .then(function (t) { info = JSON.parse(t); })
+    .catch(function () { info = null; })
+    .then(function () {
+      if (!info || !info.ok) { $('mode').textContent = 'identity unavailable'; return; }
+      if (info.ttl) TTL = info.ttl;
+      var mac4 = String(info.mac4 || '0000').toUpperCase();
+      $('badge').textContent = 'WS03-' + mac4;
+      if (!nameEl.value) nameEl.placeholder = 'ws03-' + mac4.toLowerCase();
+      var ap = info.ap_mode === true;
+      $('mode').textContent = ap ? 'Setup AP' + (info.ap_ssid ? ' · ' + info.ap_ssid : '')
+                                 : 'LAN · ' + (info.hostname || 'ws03');
+      $('mode').className = ap ? 'mode ap' : 'mode';
+      if (ap || info.has_wifi !== true) {
+        $('wifiBox').classList.add('hot');
+        $('wifiHint').textContent = 'Pick the network this camera should join.';
+      }
+    });
+
+  fetch('cgi-bin/claim.cgi?op=scan', {cache: 'no-store'})
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      var list = (j && j.networks) || [];
+      list = list.filter(function (n) { return n.ssid && !/^WS03-Setup-/.test(n.ssid); });
+      if (!list.length) return;
+      list.sort(function (a, b) { return b.signal - a.signal; });
+      var o0 = document.createElement('option');
+      o0.value = ''; o0.textContent = '- keep current / none -';
+      ssidSel.appendChild(o0);
+      list.forEach(function (n) {
+        var o = document.createElement('option');
+        o.value = n.ssid;
+        o.textContent = n.ssid + (n.secure ? '  🔒' : '  (open)') +
+          '  ' + (n.signal > -60 ? '▂▄▆' : n.signal > -75 ? '▂▄' : '▂');
+        ssidSel.appendChild(o);
+      });
+      var oo = document.createElement('option');
+      oo.value = '__other'; oo.textContent = 'Other network...';
+      ssidSel.appendChild(oo);
+      $('ssidPick').style.display = '';
+      $('ssidType').style.display = 'none';
+      if (info && (info.ap_mode || info.has_wifi !== true) && list.length) ssidSel.selectedIndex = 1;
+      ssidSel.addEventListener('change', function () {
+        $('ssidType').style.display = ssidSel.value === '__other' ? '' : 'none';
+      });
+    })
+    .catch(function () {});
+
+  function chosenSsid() {
+    if ($('ssidPick').style.display !== 'none' && ssidSel.value !== '__other') return ssidSel.value;
+    return ssidIn.value;
+  }
+
+  // ---- after the POST: wait for the tap ----------------------------------------------------
+  var poll = null, deadline = 0, lostCount = 0;
+  function stopPoll() { if (poll) clearInterval(poll); poll = null; }
+  function showTap(on) { $('tap').style.display = on ? 'block' : 'none'; f.style.display = on ? 'none' : ''; }
+  function finish(j, ssid) {
+    stopPoll(); showTap(false); f.style.display = 'none';
+    say(j.wifi_saved
+      ? 'Done - the camera is yours. It is now joining ' + ssid + '. Reconnect this phone to ' + ssid +
+        ' and open the camera (' + (j.hostname || 'ws03') + ') from your router\'s device list.'
+      : 'Done - the camera is yours. The panel now asks for the password you set.', 'ok');
+    if (!j.wifi_saved) setTimeout(function () { location.href = '/'; }, 5000);
+  }
+  function waitTap(ssid) {
+    deadline = Date.now() + TTL * 1000; lostCount = 0; showTap(true); say('');
+    poll = setInterval(function () {
+      var s = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+      $('left').textContent = Math.floor(s / 60) + ':' + ('0' + s % 60).slice(-2);
+      fetch('cgi-bin/claim.cgi?op=state', {cache: 'no-store'})
+        .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+        .then(function (j) {
+          lostCount = 0;
+          if (j.state === 'done') { finish(j, ssid); return; }
+          if (j.state === 'pending' && typeof j.left === 'number') deadline = Date.now() + j.left * 1000;
+          if (j.state === 'none' || s === 0) {
+            stopPoll(); showTap(false); go.disabled = false;
+            say('No tap arrived in time. Press "Set up the camera" again, then tap the button.', 'warn');
+          }
+        })
+        .catch(function () {
+          // The server restarts (claimed) or the setup network goes away (new Wi-Fi) right
+          // after a successful tap; several misses in a row after that point mean done.
+          if (++lostCount >= 4) {
+            stopPoll(); showTap(false); f.style.display = 'none';
+            say('The camera went quiet - if it played a rising chime, it is set up' +
+                (ssid ? ' and joining ' + ssid + '.' : '. Reload to sign in.'), 'ok');
+          }
+        });
+    }, 1000);
+  }
+
+  f.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var p1 = $('p1').value, p2 = $('p2').value, name = nameEl.value,
+        ssid = chosenSsid(), psk = $('psk').value,
+        mount = (document.querySelector('#mountSeg input:checked') || {}).value || 'upright',
+        tzOpt = tzSel.options[tzSel.selectedIndex];
+    if (p1.length < 8 || p1.length > 63) { say('The password must be 8-63 characters.', 'err'); return; }
+    if (p1 !== p2) { say('The two passwords differ.', 'err'); return; }
+    if (!tok) { say('Setup is unavailable: no CSRF token.', 'err'); return; }
+    if (name && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name)) {
+      say('The camera name must be 1-32 letters, digits, - or _.', 'err'); return;
+    }
+    if (ssid.length > 32) { say('The Wi-Fi name must be 32 characters or less.', 'err'); return; }
+    if (psk && (psk.length < 8 || psk.length > 63)) {
+      say('The Wi-Fi password must be 8-63 characters, or blank for open.', 'err'); return;
+    }
+    if (!ssid && psk) { say('Pick the Wi-Fi network as well as its password.', 'err'); return; }
+    go.disabled = true;
+    say('Sending...');
+    var body = 'csrf=' + encodeURIComponent(tok) + '&p1=' + encodeURIComponent(p1) +
+               '&p2=' + encodeURIComponent(p2) + '&mount=' + encodeURIComponent(mount);
+    if (name) body += '&name=' + encodeURIComponent(name);
+    if (ssid) body += '&ssid=' + encodeURIComponent(ssid) + '&psk=' + encodeURIComponent(psk);
+    if (tzOpt && tzOpt.value) body += '&tz=' + encodeURIComponent(tzOpt.value) +
+                                      '&tzname=' + encodeURIComponent(tzOpt.dataset.name || '');
+    fetch('cgi-bin/claim.cgi?op=set', {
+      method: 'POST', cache: 'no-store',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body
+    }).then(function (r) {
+      return r.text().then(function (t) { return {ok: r.ok, body: t}; });
+    }).then(function (res) {
+      var j = null;
+      try { j = JSON.parse(res.body); } catch (e) {}
+      if (j && j.ok && j.pending) { if (j.ttl) TTL = j.ttl; waitTap(ssid); return; }
+      go.disabled = false;
+      say((j && j.err) ? j.err : 'Setup failed (' + res.body.slice(0, 120) + ').', 'err');
+    }).catch(function () {
+      go.disabled = false;
+      say('Setup failed: the camera did not answer.', 'err');
+    });
+  });
+})();
+</script>
+</body>
+</html>

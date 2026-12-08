@@ -1,0 +1,26 @@
+config BR2_PACKAGE_WS03_USERLAND
+	bool "ws03-userland"
+	depends on BR2_PACKAGE_ANYKA_OSDRV_AK3918AV130
+	depends on BR2_PACKAGE_ONVIF_SIMPLE_SERVER
+	help
+	  Yoton WS03 userland built from source: ak_rtsp (RTSP/H.264 streamer),
+	  ws03-ctrl, ONVIF board configuration, and the small web panel. smolrtsp and its
+	  header-only libraries are downloaded at build time (all MIT).
+
+	  Also builds the GPL-2.0 SC4336 and SC3336 sensor modules
+	  (sensor_sc4336.ko, sensor_sc3336.ko), whose 2304x1296 modes are in
+	  source; the board loader picks the one matching the detected
+	  sensor. Ships the public Anyka AV130 SDK's
+	  SC2331X 2-lane ISP tuning at /etc/sensor/ (see README.md), so a
+	  flash boot has video with no local file; does not ship ak_saradc or
+	  ak_pwm_char.
+
+	  First boot is unclaimed: the web panel serves a one-time setup page
+	  until root has a password. SSH refuses the empty root password
+	  meanwhile (dropbear runs without -B), so the camera cannot be
+	  claimed or entered over the network that way; claim it on the
+	  setup page, or at the serial console, where openipc-claim
+	  prompts for a password. Setting the password closes the setup
+	  page.
+
+	  https://openipc.org

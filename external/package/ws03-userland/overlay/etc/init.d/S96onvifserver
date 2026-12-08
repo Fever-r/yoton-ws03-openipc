@@ -1,0 +1,131 @@
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+. /usr/lib/ws03/claim-common.sh
+
+IFACE=wlan0
+HTTP_CONF=/etc/httpd_onvif.conf
+WWW=/usr/share/ws03/onvif-http
+HTTP_PID=/var/run/ws03-onvif-httpd.pid
+MON_PID=/var/run/ws03-onvif-monitor.pid
+WSD_PID=/var/run/ws03-onvif-wsd.pid
+INIT=/etc/init.d/S96onvifserver
+
+# A reused PID must not stop port 80's BusyBox instance or an unrelated task.
+service_pid() {
+	pid=$(cat "$1" 2>/dev/null) || return 1
+	case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+	[ -r "/proc/$pid/cmdline" ] || return 1
+	(tr '\0' '\n' <"/proc/$pid/cmdline") 2>/dev/null | grep -qxF "$2" || return 1
+	printf '%s\n' "$pid"
+}
+
+stop_one() {
+	p=$(service_pid "$1" "$2") || p=
+	if [ -n "$p" ]; then
+		kill "$p" 2>/dev/null || :
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			service_pid "$1" "$2" >/dev/null || break
+			sleep 0.2
+		done
+		if [ "$(service_pid "$1" "$2")" = "$p" ]; then
+			kill -KILL "$p" 2>/dev/null || :
+		fi
+	fi
+	rm -f "$1"
+}
+
+identity() {
+	name=$(hostname | tr -cd 'A-Za-z0-9_.-' | cut -c1-63)
+	name=${name:-ws03}
+	mac=$(tr -cd '0-9A-Fa-f' 2>/dev/null <"/sys/class/net/$IFACE/address" | tr 'a-f' 'A-F')
+	case ${#mac} in 12) serial="WS03-$mac" ;; *) serial=WS03 ;; esac
+	fw=$(sed -n 's/^VERSION=//p' /etc/os-release | head -n 1 | tr -cd 'A-Za-z0-9_.+-')
+	scope="onvif://www.onvif.org/name/$name"
+}
+
+update_config() (
+	umask 077
+	flock -x 8 || exit 1
+	ws03_onvif_ready || exit 1
+	tmp=$(mktemp "$WS03_ONVIF_CONF.XXXXXX") || exit 1
+	trap 'rm -f "$tmp"' EXIT
+	awk -v fw="OpenIPC${fw}" -v serial="$serial" -v ifs="$IFACE" -v scope="$scope" '
+		tolower($0) ~ /^(firmware_ver|hardware_id|serial_num|ifs|port)=/ { next }
+		/^scope=onvif:\/\/www\.onvif\.org\/name\// { next }
+		{ print }
+		END {
+			print "firmware_ver=" fw
+			print "hardware_id=AK3918AV130"
+			print "serial_num=" serial
+			print "ifs=" ifs
+			print "port=8000"
+			print "scope=" scope
+		}' "$WS03_ONVIF_CONF" >"$tmp" || exit 1
+	cmp -s "$tmp" "$WS03_ONVIF_CONF" || { fsync "$tmp" && mv -f "$tmp" "$WS03_ONVIF_CONF" && sync; }
+) 8>"$WS03_CLAIM_LOCK"
+
+# DHCP is asynchronous. Restart discovery on address/name changes and retry
+# if the interface has not joined yet. HTTP itself follows the address.
+monitor() {
+	child=
+	trap '[ -z "$child" ] || { kill "$child" 2>/dev/null; wait "$child"; }; exit 0' TERM INT
+	previous=
+	while ws03_onvif_ready; do
+		identity
+		addr=$(ip -4 addr show dev "$IFACE" 2>/dev/null | awk '/inet / { print $2; exit }')
+		now="$addr $name"
+		if [ "$now" != "$previous" ] || { [ -n "$addr" ] && ! service_pid "$WSD_PID" "$WSD_PID" >/dev/null; }; then
+			stop_one "$WSD_PID" "$WSD_PID"
+			[ -z "$child" ] || wait "$child" 2>/dev/null
+			child=
+			if [ -n "$addr" ] && update_config; then
+				scopes=$(sed -n 's/^scope=//p' "$WS03_ONVIF_CONF" | paste -sd ' ' -)
+				/usr/sbin/wsd_simple_server -f -i "$IFACE" -p "$WSD_PID" \
+					-t "$WWW/onvif/wsd_files" -m WS03 -n Yoton -s "$scopes" \
+					-x 'http://%s:8000/onvif/device_service' &
+				child=$!
+			fi
+			previous=$now
+		fi
+		sleep 3
+	done
+	stop_one "$WSD_PID" "$WSD_PID"
+	stop_one "$HTTP_PID" "$HTTP_CONF"
+}
+
+start() {
+	if ! ws03_onvif_ready; then
+		echo 'ONVIF not started: claim or sync the root credential first.'
+		return 0
+	fi
+	identity
+	update_config || return 1
+	if ! service_pid "$HTTP_PID" "$HTTP_CONF" >/dev/null; then
+		busybox httpd -f -p 8000 -h "$WWW" -c "$HTTP_CONF" 9>&- </dev/null >/dev/null 2>&1 &
+		echo "$!" >"$HTTP_PID"
+	fi
+	if ! service_pid "$MON_PID" "$INIT" >/dev/null; then
+		"$INIT" monitor 9>&- </dev/null >/dev/null 2>&1 &
+		echo "$!" >"$MON_PID"
+	fi
+	sleep 0.2
+	service_pid "$HTTP_PID" "$HTTP_CONF" >/dev/null &&
+		service_pid "$MON_PID" "$INIT" >/dev/null
+}
+
+stop() {
+	stop_one "$MON_PID" "$INIT"
+	stop_one "$WSD_PID" "$WSD_PID"
+	stop_one "$HTTP_PID" "$HTTP_CONF"
+}
+
+[ "$1" != monitor ] || { monitor; exit; }
+exec 9>/var/run/ws03-onvif-service.lock || exit 1
+flock -x 9 || exit 1
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop && start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

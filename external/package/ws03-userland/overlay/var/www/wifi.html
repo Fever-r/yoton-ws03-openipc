@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi · Yoton WS03</title>
+<style>
+:root{--bg:#0f1419;--card:#182028;--bd:#283442;--fg:#e6edf3;--mut:#8b949e;--acc:#2f81f7;--ok:#2ea043;--warn:#d29922;--err:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:var(--card);border-bottom:1px solid var(--bd)}
+h1{font-size:16px;margin:0;font-weight:600}
+a.back{color:var(--acc);text-decoration:none;font-size:13px}
+a.back:hover{text-decoration:underline}
+.badge{padding:3px 8px;border-radius:99px;font-size:12px;background:#212c38;border:1px solid var(--bd)}
+.badge.ok{border-color:var(--ok);color:#56d364}.badge.err{border-color:var(--err);color:#ffa198}
+main{max-width:700px;margin:0 auto;padding:14px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px;margin-bottom:14px}
+.card h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+label{display:flex;flex-direction:column;gap:4px}
+label span{font-size:12px;color:var(--mut)}
+button,select,input[type=text],input[type=password]{background:#0f1419;color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font-size:13px}
+button{cursor:pointer;font-weight:500}button:hover{border-color:var(--acc)}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button.warn{border-color:var(--err);color:#ffa198}
+button:disabled{opacity:.5;cursor:not-allowed}
+#net_list{list-style:none;padding:0;margin:0}
+#net_list li{background:#11171e;border:1px solid var(--bd);border-radius:6px;padding:8px 10px;margin:6px 0;display:flex;align-items:center;justify-content:space-between}
+#net_list li b{color:var(--fg)}
+#net_list li{cursor:pointer}#net_list li:hover,#net_list li:focus{border-color:var(--acc);outline:none}
+#net_list li .use{font-size:11px;padding:4px 8px;border:1px solid var(--bd);border-radius:6px;background:#0f1419}
+#toast{position:fixed;bottom:14px;right:14px;background:#1f2937;border:1px solid var(--acc);padding:8px 14px;border-radius:8px;display:none;z-index:99}
+.hidden{display:none}
+.small{font-size:12px;color:var(--mut)}
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="ws03.html">&#8592; Control Panel</a>
+  <div>
+    <h1>Wi-Fi</h1>
+    <span id="st_badge" class="badge">Checking…</span>
+  </div>
+</header>
+
+<main>
+  <div class="card">
+    <h2>Current Connection</h2>
+    <div id="cur_state" class="row" style="justify-content:space-between">
+      <span>Mode:</span><span id="cur_mode" class="badge">—</span>
+    </div>
+    <div class="row" style="justify-content:space-between">
+      <span>Network (SSID):</span><b id="cur_ssid">—</b>
+    </div>
+    <div class="row" style="justify-content:space-between">
+      <span>IP Address:</span><b id="cur_ip">—</b>
+    </div>
+    <div class="row">
+      <button onclick="loadState()">Refresh</button>
+      <span class="small">First boot reads ws03wifi.conf from the SD card and saves it to flash. Later boots use the saved copy; saving here rejoins at once. Hold the reset button 3–5 s to reboot and keep it; hold 8 s or more to erase it so the next boot reads the card again.</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Join a Network</h2>
+    <div class="row">
+      <button class="pri" id="btn_scan" onclick="scanNetworks()">Scan for Networks</button>
+      <span id="scan_hint" class="small hidden">Tap a network to fill it in above.</span>
+    </div>
+    <ul id="net_list"></ul>
+    <div class="row">
+      <label>
+        <span>Network name (SSID)</span>
+        <input type="text" id="in_ssid" placeholder="e.g. MyNetwork">
+      </label>
+    </div>
+    <div class="row">
+      <label>
+        <span>Wi-Fi password (leave blank for open)</span>
+        <input type="password" id="in_psk" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;">
+      </label>
+    </div>
+    <div class="row">
+      <button class="pri" id="btn_save" onclick="saveWifi()">Save &amp; connect</button>
+      <span id="save_msg" class="small hidden"></span>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',2500);}
+function $el(id){return document.getElementById(id);}
+// Reads (state, scan) stay GET. Saving Wi-Fi is a POST carrying the token this panel handed out
+// (see cgi.sh); the token is fetched from token.cgi with the page's own Basic auth, kept in memory.
+let CSRF='';
+async function getToken(fresh){
+  if(CSRF&&!fresh)return CSRF;
+  try{
+    const r=await fetch('/cgi-bin/ws03/token.cgi',{cache:'no-store'});
+    const j=await r.json();
+    if(j&&j.ok)CSRF=j.token||'';
+  }catch(e){}
+  return CSRF;
+}
+async function api(u){
+  try{
+    const r=await fetch(u,{cache:'no-store'});
+    return await r.json();
+  }catch(e){return {ok:false,err:'request failed'};}
+}
+async function post(u){
+  try{
+    const send=async function(fresh){
+      const t=await getToken(fresh);
+      const sep=u.indexOf('?')<0?'?':'&';
+      return fetch(u+sep+'csrf='+encodeURIComponent(t),{method:'POST',cache:'no-store'});
+    };
+    let r=await send(false);
+    if(r.status===403)r=await send(true);   // token rotated after a reboot: fetch once more
+    return await r.json();
+  }catch(e){return {ok:false,err:'request failed'};}
+}
+async function loadState(){
+  const j=await api('/cgi-bin/ws03/wifi.cgi?op=state');
+  const b=$el('st_badge');
+  if(!j.ok){b.textContent='Error';b.className='badge err';return;}
+  $el('cur_mode').textContent=(j.mode||'none').toUpperCase();
+  $el('cur_mode').className='badge '+(j.mode==='sta'?'ok':'err');
+  $el('cur_ssid').textContent=j.ssid||'—';
+  $el('cur_ip').textContent=j.ip||'—';
+}
+async function scanNetworks(){
+  const btn=$el('btn_scan'); btn.disabled=true; btn.textContent='Scanning…';
+  const j=await api('/cgi-bin/ws03/wifi.cgi?op=scan');
+  btn.disabled=false; btn.textContent='Scan for Networks';
+  const list=$el('net_list'); list.innerHTML='';
+  const hint=$el('scan_hint');
+  if(!j.ok){$el('save_msg').textContent='Scan failed: '+(j.err||'unknown');$el('save_msg').className='small';$el('save_msg').classList.remove('hidden');return;}
+  hint.classList.remove('hidden');
+  (j.ssids||[]).forEach(function(n){
+    const name=n.ssid||'';
+    const li=document.createElement('li');
+    li.tabIndex=0; li.setAttribute('role','button');
+    li.title='Use this network';
+    const b=document.createElement('b'); b.textContent=name||'<hidden>';
+    const use=document.createElement('span'); use.className='use'; use.textContent='Use';
+    li.appendChild(b); li.appendChild(use);
+    const pick=function(){fillSsid(name);};
+    li.addEventListener('click',pick);
+    li.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();pick();}});
+    list.appendChild(li);
+  });
+  if(!j.ssids||j.ssids.length===0){const li=document.createElement('li');li.textContent='No networks found';li.style.color='var(--mut)';list.appendChild(li);}
+}
+function fillSsid(s){$el('in_ssid').value=s;$el('in_psk').focus();}
+async function saveWifi(){
+  const ssid=$el('in_ssid').value; const psk=$el('in_psk').value;
+  if(!ssid){$el('in_ssid').focus();return;}
+  const btn=$el('btn_save'); btn.disabled=true; btn.textContent='Saving…';
+  const j=await post('/cgi-bin/ws03/wifi.cgi?op=save&ssid='+encodeURIComponent(ssid)+'&psk='+encodeURIComponent(psk));
+  btn.disabled=false; btn.textContent='Save & connect';
+  const msg=$el('save_msg'); msg.classList.remove('hidden');
+  if(j.ok){msg.textContent='Saved to flash. The camera is rejoining; this page may drop for ~15 s. If the password was wrong, hold the reset button 8 s and use the SD card.';msg.style.color='var(--ok)'; setTimeout(loadState,15000);} else {msg.textContent='Save failed: '+(j.err||'unknown');msg.style.color='var(--err)';}
+}
+loadState();getToken();
+</script>
+</body>
+</html>

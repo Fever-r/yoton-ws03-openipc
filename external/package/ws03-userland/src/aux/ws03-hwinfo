@@ -1,0 +1,71 @@
+#!/bin/sh
+# ws03-hwinfo - Hardware & auxiliary sensor telemetry for Yoton WS03 (Anyka AK3918AV130).
+# Outputs single-line JSON (used by ws03ctl, WebUI, and diagnostics).
+#
+# Built from shell builtins on purpose: on the ARM926 every fork+exec of a
+# busybox applet costs 10-30 ms, and the first version forked ~20 of them
+# (awk per /proc file, tr per ADC read, i2c dump+sha1sum+cut), which made
+# status.cgi?hw=1 take ~0.5 s. Now: /proc and sysfs are read with `read`, and
+# only `ip` and `df` are forked.
+
+read_int() { # <file> <default> -> $RI (no subshell: $(...) would fork)
+	RI=
+	[ -r "$1" ] && read -r RI < "$1" 2>/dev/null
+	case "$RI" in ''|*[!0-9-]*) RI=${2:--1} ;; esac
+}
+
+up=0 load=0.00
+read -r up _ < /proc/uptime 2>/dev/null
+up=${up%%.*}
+read -r load _ < /proc/loadavg 2>/dev/null
+
+mtot=0 mavail=0 shmem=0
+while read -r k v _; do
+	case "$k" in
+	MemTotal:) mtot=$v ;;
+	MemAvailable:) mavail=$v ;;
+	Shmem:) shmem=$v ;;
+	esac
+done < /proc/meminfo
+
+IIO=/sys/bus/iio/devices/iio:device0
+read_int "$IIO/in_voltage0_raw" -1; adc0=$RI
+read_int "$IIO/in_voltage1_raw" -1; adc1=$RI
+read_int "$IIO/in_voltage2_raw" -1; adc2=$RI
+
+# MAC: the WS03 board's P24C02 EEPROM on I2C1 was once read with an i2c dump
+# tool, which the OpenIPC image does not ship (no i2c-tools package, and
+# BusyBox has no such applet), so that branch could only ever fail. The field
+# keeps its name and type for the panel/JSON consumers and now reports the
+# Wi-Fi MAC the driver was given, read straight from sysfs (no fork).
+eeprom_ok=false
+dmac=
+[ -r /sys/class/net/wlan0/address ] && read -r dmac < /sys/class/net/wlan0/address
+
+sd_mnt=false
+sd_free=0
+while read -r _dev mnt _rest; do
+	[ "$mnt" = /mnt/mmcblk0p1 ] && { sd_mnt=true; break; }
+done < /proc/mounts
+if [ "$sd_mnt" = true ]; then
+	sd_free=$(df -Pk /mnt/mmcblk0p1 2>/dev/null | {
+		read -r _ ; read -r _fs _tot _used avail _r; echo $(( ${avail:-0} / 1024 )); })
+fi
+
+wip=
+set -- $(ip -4 -o addr show wlan0 2>/dev/null)
+while [ $# -gt 0 ]; do
+	[ "$1" = inet ] && { wip=${2%%/*}; break; }
+	shift
+done
+
+rssi=0
+while read -r ifc _st _lnk lvl _rest; do
+	[ "$ifc" = wlan0: ] && { lvl=${lvl%.}; rssi=${lvl:-0}; break; }
+done < /proc/net/wireless 2>/dev/null
+case "$rssi" in ''|*[!0-9-]*) rssi=0 ;; esac
+read_int /sys/class/gpio/gpio70/value 1; btn_raw=$RI
+
+printf '{"uptime_s":%s,"load":"%s","mem_total_kb":%s,"mem_avail_kb":%s,"shmem_kb":%s,"adc":[%s,%s,%s],"i2c1_eeprom":%s,"derived_mac":"%s","sd_mounted":%s,"sd_free_mb":%s,"wifi_ip":"%s","wifi_rssi":%s,"reset_btn_raw":%s}\n' \
+	"${up:-0}" "${load:-0}" "${mtot:-0}" "${mavail:-0}" "${shmem:-0}" \
+	"$adc0" "$adc1" "$adc2" "$eeprom_ok" "$dmac" "$sd_mnt" "${sd_free:-0}" "$wip" "${rssi:-0}" "$btn_raw"

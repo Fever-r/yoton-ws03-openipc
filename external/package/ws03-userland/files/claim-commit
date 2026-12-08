@@ -1,0 +1,196 @@
+#!/bin/sh
+# /usr/lib/ws03/claim-commit - finish a parked WS03 claim.
+#
+# One caller: ws03-buttond, on a short press of the reset button while the
+# setup page's request is parked in $PENDING (claim.cgi op=set). The tap is the
+# proof of holding the camera. A request older than $TTL seconds is dropped.
+#
+# The parked file is key=value, one per line, every value whitelisted or hex by
+# whoever wrote it; it is read with sed and re-validated here, never sourced.
+#
+# Writes: /etc/shadow (root hash), /etc/hostname (+ hosts, hostname.auto),
+# /etc/wpa_supplicant.conf (+ fw_setenv mirror), /etc/TZ + /etc/timezone,
+# isp.flip/isp.mirror in /etc/ws03.conf (+ live via ws03ctl); removes the
+# pairing marker; writes $DONE for the page's poll; chimes.
+#
+# Host tests redirect every path: WS03_SHADOW, WS03_HOSTNAME_FILE,
+# WS03_HOSTS_FILE, WS03_HOSTNAME_AUTO_FILE, WS03_WPA_CONF, WS03_PAIRING_FILE,
+# WS03_CLAIM_PENDING, WS03_CLAIM_DONE, WS03_TZ_FILE, WS03_TIMEZONE_FILE,
+# WS03_CONF, WS03_AUDIO_BIN, WS03_CTL, WS03_HTTPD_INIT, WS03_INIT, WS03_UPTIME,
+# WS03_NO_RESTART (1 = skip the httpd restart / Wi-Fi rejoin), WS03_MAC4.
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+. "${WS03_LIB:-/usr/lib/ws03}/claim-common.sh"
+
+TTL=120
+HOSTNAME_FILE=${WS03_HOSTNAME_FILE:-/etc/hostname}
+HOSTS_FILE=${WS03_HOSTS_FILE:-/etc/hosts}
+HOSTNAME_AUTO_FILE=${WS03_HOSTNAME_AUTO_FILE:-/etc/hostname.auto}
+WPA_CONF=${WS03_WPA_CONF:-/etc/wpa_supplicant.conf}
+PAIRING_FILE=${WS03_PAIRING_FILE:-/etc/ws03_pairing}
+PENDING=${WS03_CLAIM_PENDING:-/tmp/ws03_claim_pending}
+DONE=${WS03_CLAIM_DONE:-/tmp/ws03_claim_done}
+TZ_FILE=${WS03_TZ_FILE:-/etc/TZ}
+TIMEZONE_FILE=${WS03_TIMEZONE_FILE:-/etc/timezone}
+CONF=${WS03_CONF:-/etc/ws03.conf}
+AUDIO=${WS03_AUDIO_BIN:-/usr/bin/ws03-audio}
+CTL=${WS03_CTL:-/usr/bin/ws03ctl}
+INIT=${WS03_INIT:-/etc/init.d/S95ws03}
+
+log() { logger -t ws03-claim "$*" 2>/dev/null; [ -n "${WS03_CLAIM_LOG:-}" ] && echo "$*" >> "$WS03_CLAIM_LOG"; :; }
+chime() { [ -x "$AUDIO" ] && "$AUDIO" chime "$@" >/dev/null 2>&1 </dev/null; :; }
+
+now_s() {
+	if [ -n "${WS03_UPTIME:-}" ]; then printf '%s' "$WS03_UPTIME"; return 0; fi
+	sed 's/\..*//' /proc/uptime 2>/dev/null
+}
+get() { sed -n "s/^$1=//p" "$PENDING" 2>/dev/null | head -n 1; }
+hexdec() { printf '%b' "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
+mac4() {
+	case "${WS03_MAC4:-}" in
+		[A-Fa-f0-9][A-Fa-f0-9][A-Fa-f0-9][A-Fa-f0-9]) printf '%s' "$WS03_MAC4" | tr 'A-F' 'a-f'; return 0 ;;
+	esac
+	m=$(sed 's/[^0-9A-Fa-f]//g' /sys/class/net/wlan0/address 2>/dev/null | tr 'A-F' 'a-f')
+	case "$m" in ''|*[!0-9a-f]*) printf '0000'; return 0 ;; esac
+	[ ${#m} -ge 4 ] || { printf '0000'; return 0; }
+	printf '%s' "${m#"${m%????}"}"
+}
+# conf_set <key> <val>: same file shape ws03ctl save_conf writes.
+conf_set() {
+	[ -f "$CONF" ] || : > "$CONF" || return 1
+	awk -v k="$1" -v v="$2" '
+		{ n = index($0, "="); if (n > 0 && substr($0, 1, n - 1) == k) { if (!d) { print k "=" v; d = 1 } next } print }
+		END { if (!d) print k "=" v }' "$CONF" > "$CONF.tmp.$$" && mv "$CONF.tmp.$$" "$CONF" || { rm -f "$CONF.tmp.$$"; return 1; }
+}
+
+# Same lock as the CGI and the interactive claim door.
+exec 9>"$WS03_CLAIM_LOCK" || exit 1
+flock -xn 9 || exit 0
+
+[ -f "$PENDING" ] || exit 0
+if ws03_claimed; then
+	log "camera already has an owner; parked request dropped"
+	rm -f "$PENDING"
+	exit 0
+fi
+
+t0=$(get t)
+n=$(now_s)
+case "$t0$n" in ''|*[!0-9]*) rm -f "$PENDING"; exit 1 ;; esac
+if [ $((n - t0)) -ge "$TTL" ] || [ $((n - t0)) -lt 0 ]; then
+	log "parked request expired before the tap; dropped"
+	rm -f "$PENDING"
+	chime 500:300
+	exit 1
+fi
+
+# ---- re-validate every field -----------------------------------------------------------------
+pw_hex=$(get pw_hex)
+case "$pw_hex" in ''|*[!0-9a-f]*) rm -f "$PENDING"; exit 1 ;; esac
+[ "${#pw_hex}" -le 126 ] && [ $(( ${#pw_hex} % 2 )) -eq 0 ] &&
+	printf '%s\n' "$pw_hex" | grep -Eq '^((2[0-9a-f]|[3-6][0-9a-f]|7[0-9a-e])){8,63}$' ||
+	{ rm -f "$PENDING"; exit 1; }
+name=$(get name)
+case "$name" in
+	'') ;;
+	[!A-Za-z0-9]*|*[!A-Za-z0-9_-]*) log "bad name field"; rm -f "$PENDING"; exit 1 ;;
+esac
+[ ${#name} -le 32 ] || { rm -f "$PENDING"; exit 1; }
+ssid_hex=$(get ssid_hex)
+case "$ssid_hex" in *[!0-9a-f]*) log "bad ssid field"; rm -f "$PENDING"; exit 1 ;; esac
+key=$(get key)
+case "$key" in
+	'') [ -z "$ssid_hex" ] || { rm -f "$PENDING"; exit 1; } ;;
+	key_mgmt=NONE) ;;
+	psk=*)
+		k=${key#psk=}
+		case "$k" in *[!0-9a-f]*) rm -f "$PENDING"; exit 1 ;; esac
+		[ ${#k} -eq 64 ] || { rm -f "$PENDING"; exit 1; }
+		;;
+	*) log "bad key field"; rm -f "$PENDING"; exit 1 ;;
+esac
+psk_hex=$(get psk_hex)
+case "$psk_hex" in *[!0-9a-f]*) rm -f "$PENDING"; exit 1 ;; esac
+tz=$(get tz)
+case "$tz" in *[!A-Za-z0-9\<\>+,./:-]*) log "bad tz field"; rm -f "$PENDING"; exit 1 ;; esac
+tzname=$(get tzname)
+case "$tzname" in *[!A-Za-z0-9_+/-]*) tzname="" ;; esac
+mount=$(get mount)
+case "$mount" in ''|upright|ceiling) ;; *) mount="" ;; esac
+
+# ---- the claim: ONVIF credentials and root's hash ---------------------------------------------
+pw=$(hexdec "$pw_hex")
+rm -f "$PENDING"
+ws03_commit_password "$pw" || { log "could not commit root/ONVIF credentials"; exit 1; }
+unset pw pw_hex
+
+# ---- name ------------------------------------------------------------------------------------
+# No name given: keep a name the owner chose before, else the fleet default.
+# The generic build names are what S95ws03 ensure_fleet_hostname replaces, so
+# they must not be made permanent here.
+if [ -z "$name" ]; then
+	name=$(sed 's/[[:space:]]//g' "$HOSTNAME_FILE" 2>/dev/null | sed -n '1p' | sed 's/[^A-Za-z0-9_-]//g')
+	case "$name" in ''|ws03|openipc-*|ak3918av130-*) name="ws03-$(mac4)" ;; esac
+fi
+( umask 022; printf '%s\n' "$name" > "$HOSTNAME_FILE" ) 2>/dev/null
+[ -n "${WS03_HOSTNAME_FILE:-}" ] || hostname -F "$HOSTNAME_FILE" >/dev/null 2>&1 || true
+if [ -f "$HOSTS_FILE" ]; then
+	if grep -q '^[[:space:]]*127\.0\.1\.1' "$HOSTS_FILE" 2>/dev/null; then
+		sed "s|^[[:space:]]*127\.0\.1\.1[[:space:]].*|127.0.1.1	$name|" "$HOSTS_FILE" > "$HOSTS_FILE.ws03tmp" 2>/dev/null &&
+			mv -f "$HOSTS_FILE.ws03tmp" "$HOSTS_FILE" 2>/dev/null
+		rm -f "$HOSTS_FILE.ws03tmp"
+	else
+		printf '127.0.1.1\t%s\n' "$name" >> "$HOSTS_FILE" 2>/dev/null
+	fi
+fi
+: > "$HOSTNAME_AUTO_FILE" 2>/dev/null || true
+
+# ---- Wi-Fi (same file shape as wifi.cgi) -----------------------------------------------------
+wifi_saved=false
+if [ -n "$ssid_hex" ]; then
+	umask 077
+	cat > "$WPA_CONF.new" <<WIFIEOF
+ctrl_interface=/var/run/wpa_supplicant
+network={
+    ssid=$ssid_hex
+    scan_ssid=1
+    $key
+}
+WIFIEOF
+	chmod 600 "$WPA_CONF.new" && mv -f "$WPA_CONF.new" "$WPA_CONF" && wifi_saved=true
+	rm -f "$WPA_CONF.new"
+	sync
+	if [ "$wifi_saved" = true ] && command -v fw_setenv >/dev/null 2>&1; then
+		fw_setenv wlanssid "$(hexdec "$ssid_hex")" 2>/dev/null || true
+		fw_setenv wlanpass "$(hexdec "$psk_hex")" 2>/dev/null || true
+	fi
+fi
+
+# ---- timezone (takes effect for new processes; the next boot for everything) -----------------
+if [ -n "$tz" ]; then
+	( umask 022; printf '%s\n' "$tz" > "$TZ_FILE" ) 2>/dev/null
+	[ -n "$tzname" ] && ( umask 022; printf '%s\n' "$tzname" > "$TIMEZONE_FILE" ) 2>/dev/null
+fi
+
+# ---- mounting: ceiling = image turned 180 degrees = flip + mirror -----------------------------
+if [ -n "$mount" ]; then
+	v=0
+	[ "$mount" = ceiling ] && v=1
+	umask 022
+	conf_set isp.flip "$v" && conf_set isp.mirror "$v"
+	[ -x "$CTL" ] && { "$CTL" set isp.flip "$v" >/dev/null 2>&1; "$CTL" set isp.mirror "$v" >/dev/null 2>&1; }
+fi
+sync
+
+rm -f "$PAIRING_FILE" "$PENDING" 2>/dev/null
+( umask 022; printf '{"ok":true,"state":"done","hostname":"%s","wifi_saved":%s}\n' "$name" "$wifi_saved" > "$DONE" )
+log "claimed (button tap); name $name, wifi_saved $wifi_saved"
+chime 880:110 1320:200 --gap 40
+exec 9>&-
+
+[ "${WS03_NO_RESTART:-0}" = 1 ] && exit 0
+# Let the page's poll (1 s) read $DONE before the server changes mode and,
+# with a new network, before the setup AP goes away.
+sleep 4
+ws03_start_claimed_services
+[ "$wifi_saved" = true ] && "$INIT" wifi-apply >/dev/null 2>&1
+exit 0

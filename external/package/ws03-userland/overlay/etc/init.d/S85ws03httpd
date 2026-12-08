@@ -1,0 +1,181 @@
+#!/bin/sh
+# BusyBox httpd on port 80. Two modes, both keyed on one fact: does root have a
+# password hash in /etc/shadow?
+#
+# UNCLAIMED (root's shadow field is empty) - the OpenIPC first-boot state:
+#   httpd serves /var/www/claim ONLY, with no access rules (-c), because there
+#   is no credential to check yet. That directory holds one page and one CGI:
+#   the one-time setup form that sets root's password.
+#
+#   Note for reviewers: /var/www/claim sits INSIDE the claimed docroot, so once
+#   claimed the page is still readable at /claim/index.html by whoever holds the
+#   root password. It is a static form and harmless - its POST target,
+#   /var/www/claim/cgi-bin/claim.cgi, is NOT under /var/www/cgi-bin, so the
+#   claimed server answers 404 for it, and the CGI itself refuses to run while a
+#   hash exists (tested: 404 and 403 respectively). Only the CGI can write a
+#   password, so nothing is exposed by the page.
+#
+# CLAIMED - the panel:
+#   httpd serves /var/www (ws03.html, wifi.html, /cgi-bin/ws03/*.cgi) and every
+#   URL needs HTTP basic auth: user "root", password = the system root password.
+#   The access rules are generated at start-up into /tmp/ws03httpd.conf (mode
+#   600) as the single rule "/:root:<root's crypt hash from /etc/shadow>", so no
+#   credential is stored in the image. (BusyBox's "$p$user" shortcut is not
+#   usable here: tested, it never matches in this build.)
+#
+# Fails closed in the claimed branch:
+#   - root has a hash BusyBox httpd cannot verify ($1$/$5$/$6$ only) -> NOT
+#     started. BusyBox httpd treats a password that does not start with "$" as
+#     PLAIN TEXT, so anything else in /etc/shadow (empty, "!", "*", DES) is
+#     refused rather than copied into the rule.
+#   - "refresh" (cron, every minute) re-reads /etc/shadow: a changed root
+#     password replaces the rule and sends httpd SIGHUP (httpd only re-reads its
+#     rules on SIGHUP); a claim, or a removed password, switches modes.
+#
+# State changes (Wi-Fi save, cfg apply/reset, PTZ, LED, audio, SD) are POST-only
+# and must carry the per-boot CSRF token in /tmp/ws03csrf (mode 600, created
+# below); the CGIs enforce both (cgi.sh). Reads (status, scan, state, the live
+# snapshot) stay GET.
+PIDF=/var/run/ws03httpd.pid
+MODEF=/var/run/ws03httpd.mode
+CONF=/tmp/ws03httpd.conf
+CSRF=/tmp/ws03csrf
+CLAIMDIR=/var/www/claim
+
+# csrf_init: (re)create the CSRF token the panel's state changes must carry (see cgi.sh): 32 hex
+# chars from /dev/urandom, mode 600, root only, fresh each start. Created here, before httpd can
+# answer, so a file left in the world-writable /tmp cannot be chosen for us. If this fails the CGIs
+# create it lazily; if that fails too, every state change is refused 403 (reads still work).
+csrf_init() {
+	t=$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	case "$t" in ''|*[!0-9a-f]*) return 1 ;; esac
+	[ ${#t} -eq 32 ] || return 1
+	rm -f "$CSRF"
+	( umask 077; printf '%s\n' "$t" > "$CSRF" ) && chmod 600 "$CSRF"
+}
+
+# root's shadow field, empty when unclaimed.
+root_field() {
+	sed -n 's/^root:\([^:]*\):.*/\1/p' /etc/shadow 2>/dev/null | head -n 1
+}
+
+# 0 = the camera has an owner (any non-empty hash). This is the same test
+# openipc-claim and the claim CGI use, so the three doors cannot disagree.
+claimed() {
+	[ -n "$(root_field)" ]
+}
+
+# Prints root's hash if it is a crypt hash BusyBox httpd will verify; else prints nothing.
+root_hash() {
+	h=$(root_field)
+	case "$h" in
+		*[!A-Za-z0-9./\$]*) return 1 ;;
+		\$1\$?*|\$5\$?*|\$6\$?*) echo "$h" ;;
+		*) return 1 ;;
+	esac
+}
+
+# make_conf <dest>: write the single rule; returns 1 if root has no usable password.
+make_conf() {
+	h=$(root_hash) && [ -n "$h" ] || return 1
+	( umask 077; printf '/:root:%s\n' "$h" > "$1" ) || return 1
+	chmod 600 "$1"
+}
+
+# Both WebUI and ONVIF use BusyBox httpd. Only our config pathname identifies
+# this particular listener, including when a recorded PID has been reused.
+running() {
+	pid=$(cat "$PIDF" 2>/dev/null) || return 1
+	case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+	(tr '\0' '\n' <"/proc/$pid/cmdline") 2>/dev/null | grep -qxF "$CONF"
+}
+
+start() {
+	echo "Starting ws03 httpd on :80..."
+	running && return 0
+	if claimed; then
+		if ! make_conf "$CONF"; then
+			rm -f "$CONF"
+			echo "ws03 httpd: root password is not a crypt hash httpd can verify, NOT started" >&2
+			logger -t ws03httpd "root hash unusable: web panel off (serial console: passwd root)" 2>/dev/null
+			return 1
+		fi
+		csrf_init || logger -t ws03httpd "csrf token init failed: state changes will be refused" 2>/dev/null
+		httpd -p 80 -h /var/www -r WS03 -c "$CONF" -f </dev/null >/dev/null 2>&1 &
+		echo full > "$MODEF"
+	else
+		# Unclaimed: no password exists to authenticate with, so the only thing
+		# served is the setup page (docroot /var/www/claim, never /var/www).
+		if [ ! -f "$CLAIMDIR/index.html" ]; then
+			echo "ws03 httpd: unclaimed and $CLAIMDIR/index.html missing, NOT started" >&2
+			return 1
+		fi
+		csrf_init || logger -t ws03httpd "csrf token init failed: claim form will refuse" 2>/dev/null
+		# Captive portal: every unknown path (a phone's /generate_204,
+		# /hotspot-detect.html, /connecttest.txt, which ws03-dnsd steers
+		# here on the setup AP) gets portal.html, a 404 that sends the
+		# browser to "/". Anything but the expected reply makes the phone
+		# open its sign-in sheet. The file holds only that E404 line: no
+		# A:/D:/user rules, so access stays exactly as open as before.
+		# The path is relative because httpd has chdir'd to its home.
+		( umask 077; printf 'E404:portal.html\n' > "$CONF" )
+		httpd -p 80 -h "$CLAIMDIR" -c "$CONF" -f </dev/null >/dev/null 2>&1 &
+		echo claim > "$MODEF"
+		logger -t ws03httpd "unclaimed: serving the setup page only" 2>/dev/null
+	fi
+	echo "$!" > "$PIDF"
+	sleep 0.2
+	running
+}
+
+stop() {
+	if running; then
+		kill "$pid" 2>/dev/null || :
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			running || break
+			sleep 0.2
+		done
+		running && return 1
+	fi
+	rm -f "$PIDF" "$MODEF" "$CONF"
+	# The CSRF token (cgi.sh) only has to live while the panel does; drop it so a later start issues
+	# a fresh one. It is created lazily by the CGIs, mode 0600, root only.
+	rm -f "$CSRF"
+}
+
+refresh() {
+	if ! running; then
+		start >/dev/null 2>&1
+		return 0
+	fi
+	# A claim (or a firstboot wipe) changes the mode; anything else is a
+	# password change inside the claimed mode.
+	want=claim
+	claimed && want=full
+	if [ "$want" != "$(cat "$MODEF" 2>/dev/null)" ]; then
+		stop || return 1
+		start >/dev/null 2>&1
+		logger -t ws03httpd "claim state changed: web server restarted in $want mode" 2>/dev/null
+		return 0
+	fi
+	[ "$want" = full ] || return 0
+	if make_conf "$CONF.new"; then
+		if cmp -s "$CONF.new" "$CONF"; then rm -f "$CONF.new"; else
+			mv "$CONF.new" "$CONF" && kill -HUP "$(cat "$PIDF")" 2>/dev/null
+			logger -t ws03httpd "root password changed: web rules reloaded" 2>/dev/null
+		fi
+	else
+		rm -f "$CONF.new"
+		stop
+		logger -t ws03httpd "root password removed or unusable: web panel stopped" 2>/dev/null
+	fi
+	return 0
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop && start ;;
+	refresh) refresh ;;
+	*) echo "Usage: $0 {start|stop|restart|refresh}"; exit 1 ;;
+esac

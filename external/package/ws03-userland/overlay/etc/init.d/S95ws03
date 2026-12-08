@@ -1,0 +1,510 @@
+#!/bin/sh
+# /etc/init.d/S95ws03 - Master WS03 OpenIPC userland supervisor
+#
+# Wi-Fi policy (stage 6h, finished-product loop; no access-point mode):
+#   - Saved network is /etc/wpa_supplicant.conf. It may be baked into the image
+#     at build time (no SD card), or copied from SD /ws03wifi.conf on first boot
+#     onto the jffs2 rootfs_data overlay. A baked file is hidden by the 8 s wipe
+#     (overlay whiteout); the next boot then reads the SD card if one is present.
+#   - If that file already has an ssid (baked, or saved on the overlay), join it
+#     and do not read the SD card.
+#   - If it does not (first boot with nothing baked, or after the 8 s wipe),
+#     copy SD /ws03wifi.conf into flash, then join. The SD file is left in place.
+#   - WebUI Save (wifi.cgi) rewrites the file, then runs "S95ws03 wifi-apply" to rejoin at once.
+#   - Reset button (ws03-buttond): release at 3-5 s reboots and keeps flash;
+#     hold 5-7 s deletes the flash file, drops the hostname override and creates
+#     /etc/ws03_pairing, then reboots.
+#
+# Setup AP / pairing mode (stage 6d):
+#   - With no saved Wi-Fi (and no SD ws03wifi.conf) the camera raises a SoftAP
+#     "WS03-Setup-<MAC4>" at 192.168.4.1 so the claim page can also be reached
+#     without a home network.
+#   - /etc/ws03_pairing (written by the 5-7 s factory reset) forces that AP on
+#     the next boot even when a stale SD card is inserted. The claim CGI and a
+#     successful Wi-Fi save remove it.
+#   - The DHCP client sends "ws03-<mac4>" as its hostname, so several cameras
+#     are distinguishable on one LAN. /etc/hostname.auto protects that name
+#     from OpenIPC's own S31hostname.
+#
+# SD file (wpa_supplicant format, plain password, FAT32 root):
+#   ctrl_interface=/var/run/wpa_supplicant
+#   network={
+#       ssid="MySSID"
+#       scan_ssid=1
+#       psk="MyPassword"
+#   }
+#
+# PTZ / aux I/O / HTTPD / ONVIF are started once wlan0 exists, and ak_rtsp is
+# supervised in a restart loop.
+#
+# Link watchdog: nothing used to notice a Wi-Fi path that died while Linux kept
+# running (wpa_supplicant exit, USB Wi-Fi wedge), so the camera stayed off the
+# LAN until a power cycle. /usr/lib/ws03/wifi-watchdog escalates rejoin ->
+# reboot, and stays inert during setup/pairing, wifi-apply and sysupgrade.
+#
+# The Wi-Fi driver is loaded by OpenIPC's own S40network: S35modules loads
+# ak_hcd (USB host) first, and the profile's /etc/ws03.env (fw_env.config
+# points at it, never at flash) sets wlandev=atbm606x-generic-usb, which
+# /etc/wireless/usb turns into modprobe atbm606x_wifi_usb.
+
+SDDEV=/dev/mmcblk0p1
+SDWIFI=ws03wifi.conf
+LOG=/tmp/ws03.log
+RTSPLOG=/tmp/ak_rtsp.log
+SUPPID=/var/run/ws03_rtsp_sup.pid
+CAPPID=/var/run/ws03_logcap.pid
+WIFIWDPID=/var/run/ws03_wifiwd.pid
+
+# A line that starts with ssid= (not scan_ssid= / bssid=).
+has_ssid() { [ -s "$1" ] && grep -q '^[[:space:]]*ssid=' "$1"; }
+
+# Last 4 hex characters of wlan0's MAC, lowercase (xx:xx:xx:xx:ee:ff -> eeff).
+# Falls back to 0000 when wlan0 (or its address) is not there yet.
+mac4_lower() {
+    _mac=$(sed 's/[^0-9A-Fa-f]//g' /sys/class/net/wlan0/address 2>/dev/null | tr 'A-F' 'a-f')
+    case "$_mac" in
+        ''|*[!0-9a-f]*) printf '0000'; return 0 ;;
+    esac
+    [ ${#_mac} -ge 4 ] || { printf '0000'; return 0; }
+    printf '%s' "${_mac#"${_mac%????}"}"
+}
+
+mac4_upper() { mac4_lower | tr 'a-f' 'A-F'; }
+
+# Active sensor module -> profile name ("sc4336" / "sc3336"), empty when no
+# sensor module is loaded. Both drivers bind the same DT node and anyka-board.sh
+# loads exactly one; this is the same test ak_rtsp uses to pick its
+# SensorProfile row, so the shell and the streamer always agree on the name.
+sensor_name() {
+    if [ -d /sys/module/sensor_sc3336 ]; then
+        printf 'sc3336'
+    elif [ -d /sys/module/sensor_sc4336 ]; then
+        printf 'sc4336'
+    fi
+}
+
+# Make the camera's name unique on a fleet: replace a generic build/default
+# hostname with ws03-<mac4>, push it into the kernel and /etc/hosts, and touch
+# /etc/hostname.auto so OpenIPC's S31hostname leaves it alone. Prints the
+# sanitized active name (safe for udhcpc -x hostname: and for JSON).
+ensure_fleet_hostname() {
+    _hf=${WS03_HOSTNAME_FILE:-/etc/hostname}
+    _auto=${WS03_HOSTNAME_AUTO_FILE:-/etc/hostname.auto}
+    _hosts=${WS03_HOSTS_FILE:-/etc/hosts}
+    _cur=$(sed 's/[[:space:]]//g' "$_hf" 2>/dev/null | sed -n '1p')
+    case "$_cur" in
+        ''|ws03|openipc-*|ak3918av130-*)
+            _new="ws03-$(mac4_lower)"
+            ( umask 022; printf '%s\n' "$_new" > "$_hf" ) 2>/dev/null
+            hostname -F "$_hf" >/dev/null 2>&1
+            if [ -f "$_hosts" ]; then
+                if grep -q '^[[:space:]]*127\.0\.1\.1' "$_hosts" 2>/dev/null; then
+                    sed "s|^[[:space:]]*127\.0\.1\.1[[:space:]].*|127.0.1.1	$_new|" \
+                        "$_hosts" > "$_hosts.ws03tmp" 2>/dev/null &&
+                        mv -f "$_hosts.ws03tmp" "$_hosts" 2>/dev/null
+                    rm -f "$_hosts.ws03tmp"
+                else
+                    printf '127.0.1.1\t%s\n' "$_new" >> "$_hosts" 2>/dev/null
+                fi
+            fi
+            : > "$_auto" 2>/dev/null
+            _cur=$_new
+            ;;
+    esac
+    _clean=$(printf '%s' "$_cur" | sed 's/[^A-Za-z0-9_-]//g')
+    [ -n "$_clean" ] || _clean="ws03-$(mac4_lower)"
+    printf '%s' "$_clean"
+}
+
+# One-time import of SD card Wi-Fi config into flash (/etc/wpa_supplicant.conf).
+import_sd_wifi() {
+    local i f=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -r /mnt/mmcblk0p1/$SDWIFI ] && { f=/mnt/mmcblk0p1/$SDWIFI; break; }
+        sleep 1
+    done
+    if [ -z "$f" ]; then
+        mkdir -p /tmp/sd
+        mount -t vfat -o ro "$SDDEV" /tmp/sd 2>/dev/null
+        [ -r /tmp/sd/$SDWIFI ] && f=/tmp/sd/$SDWIFI
+    fi
+    if [ -n "$f" ] && has_ssid "$f"; then
+        umask 077
+        if cp "$f" /etc/wpa_supplicant.conf && chmod 600 /etc/wpa_supplicant.conf && sync; then
+            echo "ws03: imported Wi-Fi from SD into flash" >> "$LOG"
+            return 0
+        fi
+        rm -f /etc/wpa_supplicant.conf
+        echo "ws03: copy of $SDWIFI into flash FAILED (partial file removed)" >> "$LOG"
+        return 1
+    fi
+    echo "ws03: no ws03wifi.conf on the SD card" >> "$LOG"
+    return 1
+}
+
+# Join a saved network as a station. The DHCP client advertises the camera's
+# unique fleet name, not a hardcoded "ws03".
+start_sta() {
+    local wf="" camhost=""
+    has_ssid /etc/wpa_supplicant.conf && wf=/etc/wpa_supplicant.conf
+    [ -z "$wf" ] && import_sd_wifi && has_ssid /etc/wpa_supplicant.conf && wf=/etc/wpa_supplicant.conf
+    [ -z "$wf" ] && return 1
+    rm -f "${WS03_AP_MODE_FILE:-/tmp/ws03_ap_mode}"
+    camhost=$(ensure_fleet_hostname)
+    umask 077
+    { grep -q '^ctrl_interface=' "$wf" || echo "ctrl_interface=/var/run/wpa_supplicant"; cat "$wf"; } > /tmp/wpa.conf
+    chmod 600 /tmp/wpa.conf
+    ifconfig wlan0 up
+    # -P: the link watchdog checks liveness through this pidfile without forking.
+    wpa_supplicant -B -D nl80211 -i wlan0 -c /tmp/wpa.conf -P /var/run/wpa_supplicant.wlan0.pid
+    udhcpc -i wlan0 -b -t 10 -T 2 -x "hostname:$camhost"
+    return 0
+}
+
+# Scan once as a station and keep the result for the setup page's network list
+# (claim.cgi op=scan): once wlan0 is the AP it cannot scan. Best effort, about
+# 6 s; an empty file just means the page shows a typed SSID field only.
+prescan() {
+    local i=0
+    killall wpa_supplicant 2>/dev/null
+    rm -f /tmp/ws03_scan.txt
+    umask 077
+    printf 'ctrl_interface=/tmp/wpa_scan_ctrl\n' > /tmp/wpa_scan.conf
+    ip link set wlan0 up 2>/dev/null
+    wpa_supplicant -B -D nl80211 -i wlan0 -c /tmp/wpa_scan.conf >/dev/null 2>&1 || return 0
+    sleep 1
+    wpa_cli -p /tmp/wpa_scan_ctrl -i wlan0 scan >/dev/null 2>&1
+    while [ "$i" -lt 8 ]; do
+        sleep 1
+        i=$((i + 1))
+        wpa_cli -p /tmp/wpa_scan_ctrl -i wlan0 scan_results 2>/dev/null > /tmp/ws03_scan.new
+        [ "$(wc -l < /tmp/ws03_scan.new)" -gt 1 ] && [ "$i" -ge 4 ] && break
+    done
+    mv -f /tmp/ws03_scan.new /tmp/ws03_scan.txt 2>/dev/null
+    chmod 644 /tmp/ws03_scan.txt 2>/dev/null
+    echo "ws03: pre-AP scan saw $(($(wc -l < /tmp/ws03_scan.txt 2>/dev/null || echo 1) - 1)) BSS" >> "$LOG"
+    wpa_cli -p /tmp/wpa_scan_ctrl -i wlan0 terminate >/dev/null 2>&1
+    sleep 1
+    killall wpa_supplicant 2>/dev/null
+    rm -f /tmp/wpa_scan.conf
+}
+
+# Raise the fleet setup AP so an unconfigured (or factory-reset) camera can be
+# claimed without any home network: open network WS03-Setup-<MAC4>, camera at
+# 192.168.4.1, DHCP served by udhcpd. DHCP hands out the camera as the DNS
+# server and ws03-dnsd answers every name with 192.168.4.1, so a phone's
+# connectivity check lands on the setup page and opens it by itself
+# (captive portal; S85ws03httpd serves portal.html for unknown paths).
+start_ap() {
+    local ssid=""
+    ssid="WS03-Setup-$(mac4_upper)"
+    # Mark the mode before taking down STA, not after the several-second scan.
+    printf '%s\n' "$ssid" > "${WS03_AP_MODE_FILE:-/tmp/ws03_ap_mode}"
+    killall udhcpd udhcpc wpa_supplicant ws03-dnsd 2>/dev/null
+    ensure_fleet_hostname >/dev/null
+    prescan
+    umask 077
+    cat > /tmp/wpa_ap.conf <<APEOF
+ctrl_interface=/tmp/wpa_ap_ctrl
+ap_scan=2
+network={
+    ssid="$ssid"
+    mode=2
+    frequency=2437
+    key_mgmt=NONE
+}
+APEOF
+    chmod 600 /tmp/wpa_ap.conf
+    ip addr flush dev wlan0 2>/dev/null
+    ip addr add 192.168.4.1/24 dev wlan0
+    ip link set wlan0 up
+    wpa_supplicant -B -D nl80211 -i wlan0 -c /tmp/wpa_ap.conf
+    cat > /tmp/udhcpd.conf <<DHEOF
+start 192.168.4.10
+end 192.168.4.50
+interface wlan0
+option subnet 255.255.255.0
+option router 192.168.4.1
+option dns 192.168.4.1
+option lease 600
+lease_file /tmp/udhcpd.leases
+DHEOF
+    : > /tmp/udhcpd.leases
+    if command -v udhcpd >/dev/null 2>&1; then
+        udhcpd /tmp/udhcpd.conf
+    fi
+    [ -x /usr/bin/ws03-dnsd ] && (/usr/bin/ws03-dnsd -a 192.168.4.1 >/dev/null 2>&1 &)
+    echo "ws03: setup AP up $ssid at 192.168.4.1" >> "$LOG"
+    return 0
+}
+
+# Rejoin with the file just saved by the WebUI (wifi.cgi). start_sta re-reads /etc/wpa_supplicant.conf.
+# A failed rejoin falls back to the setup AP instead of leaving the camera
+# unreachable: no saved network, or one that gives wlan0 no IPv4 address within
+# 20 s (mistyped password, network out of range).
+wifi_apply_run() {
+    local i=0
+    killall udhcpd udhcpc wpa_supplicant ws03-dnsd 2>/dev/null
+    rm -f "${WS03_AP_MODE_FILE:-/tmp/ws03_ap_mode}" "${WS03_PAIRING_FILE:-/etc/ws03_pairing}"
+    ip addr flush dev wlan0 2>/dev/null
+    sleep 1
+    if start_sta; then
+        while [ "$i" -lt 20 ]; do
+            if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
+                echo "ws03: Wi-Fi re-applied from saved config" >> "$LOG"
+                return 0
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+        echo "ws03: Wi-Fi did not connect in 20 s, starting setup AP" >> "$LOG"
+    else
+        echo "ws03: Wi-Fi re-apply failed, starting setup AP" >> "$LOG"
+    fi
+    start_ap
+}
+
+# The link watchdog must not read the 20 s the rejoin spends without an address
+# (or the AP teardown) as a dead link, so it stays inert while this lock names a
+# live pid. The wrapper removes the lock on every return path of the body.
+wifi_apply() {
+    local alock rc
+    alock=${WS03_WIFI_APPLY_LOCK:-/tmp/ws03_wifi_apply.lock}
+    [ ! -e /tmp/sysupgrade.lock ] || return 1
+    (set -C; echo $$ > "$alock") 2>/dev/null || return 1
+    wifi_apply_run
+    rc=$?
+    rm -f "$alock"
+    return $rc
+}
+
+# Restart the station link after the watchdog found it dead. Unlike wifi_apply
+# there is no setup-AP fallback: a claimed camera whose home network is briefly
+# down must keep retrying that network, and the watchdog's reboot is the last
+# resort. udhcpd and ws03-dnsd belong to the setup AP and are left alone.
+wifi_rejoin() {
+    [ ! -e /tmp/sysupgrade.lock ] &&
+    [ ! -e "${WS03_WIFI_APPLY_LOCK:-/tmp/ws03_wifi_apply.lock}" ] &&
+    [ ! -e "${WS03_AP_MODE_FILE:-/tmp/ws03_ap_mode}" ] || return 1
+    killall udhcpc wpa_supplicant 2>/dev/null
+    ip addr flush dev wlan0 2>/dev/null
+    sleep 1
+    echo "ws03: Wi-Fi rejoin (link watchdog)" >> "$LOG"
+    start_sta
+}
+
+cap_log_loop() {
+    trap 'exit 0' TERM INT
+    while :; do
+        for lf in "$RTSPLOG" "$LOG"; do
+            if [ -f "$lf" ] && [ "$(wc -c < "$lf" 2>/dev/null || echo 0)" -gt 65536 ]; then
+                # Trim IN PLACE (keep the inode): ak_rtsp holds its stdout fd with O_APPEND,
+                # so a mv would leave the writers on a deleted inode, the visible log frozen
+                # and the unlinked file growing in RAM.
+                tail -c 16384 "$lf" > "$lf.trim" && cat "$lf.trim" > "$lf" && rm -f "$lf.trim"
+            fi
+        done
+        sleep 30
+    done
+}
+
+ws03_claimed() {
+    [ -n "$(sed -n 's/^root:\([^:]*\):.*/\1/p' /etc/shadow 2>/dev/null | head -n 1)" ]
+}
+
+start_daemons() {
+    [ -x /usr/bin/ws03-motor ] && ! pidof ws03-motor >/dev/null 2>&1 && (/usr/bin/ws03-motor daemon --conf /etc/ws03.conf >/dev/null 2>&1 &)
+    [ -x /usr/bin/ws03-buttond ] && ! pidof ws03-buttond >/dev/null 2>&1 && (/usr/bin/ws03-buttond >/dev/null 2>&1 &)
+    [ -x /etc/init.d/S85ws03httpd ] && /etc/init.d/S85ws03httpd start >/dev/null 2>&1
+}
+
+start_rtsp_supervisor() {
+    ws03_claimed || return 0
+    # Without the packaged video modules a restart loop cannot help.
+    if ! grep -q '^ak_venc_bridge ' /proc/modules; then
+        echo "ws03: video modules not loaded (no sensor module), ak_rtsp not started" >> "$LOG"
+        return 0
+    fi
+    # Live ISP tuning override, staged into /tmp for this start only (ak_rtsp
+    # reads /tmp/sensor_isp.conf first, then /etc/sensor/isp_<sensor>.conf,
+    # then the packaged generic profile). A per-sensor file wins over the
+    # generic one, so an SC3336 lab profile never changes an SC4336 camera.
+    local sensor
+    sensor=$(sensor_name)
+    if [ -n "$sensor" ] && [ -f "/local_only/sensor_isp_$sensor.conf" ]; then
+        cp "/local_only/sensor_isp_$sensor.conf" /tmp/sensor_isp.conf
+    elif [ -f /local_only/sensor_isp.conf ]; then
+        cp /local_only/sensor_isp.conf /tmp/sensor_isp.conf
+    elif [ -f /ak/sensor_isp.conf ]; then
+        cp /ak/sensor_isp.conf /tmp/sensor_isp.conf
+    fi
+    # Idempotent: `S95ws03 start` is run again by the WebUI, by wifi-apply and
+    # by hand during a probe. Before 2026-11-30 every extra start left another
+    # respawn loop behind (seven PIDs after five restores), each able to
+    # respawn ak_rtsp; only the newest one had a pidfile, so `stop` could not
+    # end the others. Refuse to spawn a second loop while the recorded one is
+    # alive.
+    if [ -f "$SUPPID" ]; then
+        oldpid=$(cat "$SUPPID" 2>/dev/null)
+        if [ -n "$oldpid" ] && [ -d "/proc/$oldpid" ]; then
+            echo "ws03: rtsp supervisor already running (pid $oldpid), not starting another" >> "$LOG"
+            return 0
+        fi
+        rm -f "$SUPPID"
+    fi
+    (
+        cd /tmp || exit 1
+        # Own pid, so "stop" can end this subshell (kill $$ wrote the parent
+        # S95ws03 PID before). Children are killed by the trap, so a stop
+        # during wait/sleep still leaves no ak_rtsp or sleep stub behind.
+        RPID=""
+        APID=""
+        MARK=""
+        trap 'kill "$RPID" "$APID" "$MARK" 2>/dev/null; exit 0' TERM INT
+        # A missing sensor used to crash ak_rtsp at once and this loop
+        # respawned it every 2 s. Back off on a fast death; a run that stayed
+        # up (marker file) keeps the short gap, including an intentional restart.
+        delay=2
+        while :; do
+            /ak/ak_rtsp >> "$RTSPLOG" 2>&1 &
+            RPID=$!
+            ( sleep 3 && [ -x /usr/bin/ws03ctl ] && /usr/bin/ws03ctl apply >/dev/null 2>&1 ) &
+            APID=$!
+            rm -f /tmp/ak_rtsp.up
+            ( sleep 15 && echo up > /tmp/ak_rtsp.up ) &
+            MARK=$!
+            wait "$RPID"
+            rc=$?
+            kill "$APID" 2>/dev/null
+            kill "$MARK" 2>/dev/null
+            wait "$APID" 2>/dev/null
+            wait "$MARK" 2>/dev/null
+            # Sleep the current gap, then stretch it if this death was fast.
+            # A run that outlived the 15 s marker resets the next gap to 2 s.
+            echo "ak_rtsp exited ($rc), restarting in ${delay}s" >> "$RTSPLOG"
+            sleep "$delay"
+            if [ -f /tmp/ak_rtsp.up ]; then
+                delay=2
+                rm -f /tmp/ak_rtsp.up
+            else
+                delay=$((delay * 2))
+                [ "$delay" -gt 60 ] && delay=60
+            fi
+        done
+    ) &
+    echo $! > "$SUPPID"
+}
+
+# 0 when the pidfile names a live process.
+pidfile_alive() {
+    local p
+    [ -f "$1" ] || return 1
+    p=$(cat "$1" 2>/dev/null)
+    [ -n "$p" ] && [ -d "/proc/$p" ]
+}
+
+# Same idempotency as the supervisor: start is re-run by the WebUI and by hand.
+start_wifi_watchdog() {
+    [ -x /usr/lib/ws03/wifi-watchdog ] || return 0
+    pidfile_alive "$WIFIWDPID" && return 0
+    rm -f "$WIFIWDPID"
+    nice -n 10 /usr/lib/ws03/wifi-watchdog run >/dev/null 2>&1 &
+    echo $! > "$WIFIWDPID"
+}
+
+start() {
+    # Console marker: the RAM-boot test harness waits for exactly this line
+    # (stdout of rcS = serial console). Also kept in the log.
+    echo "Starting WS03 OpenIPC services"
+    echo "Starting WS03 OpenIPC services" >> "$LOG"
+    (
+        # Same idempotency as the supervisor: a second log-capper would trim
+        # the same files from two loops and the pidfile would only track the
+        # newest, so check the recorded one first.
+        if [ -f "$CAPPID" ]; then
+            oldcap=$(cat "$CAPPID" 2>/dev/null)
+            if [ -n "$oldcap" ] && [ -d "/proc/$oldcap" ]; then
+                echo "ws03: log capper already running (pid $oldcap), not starting another" >> "$LOG"
+            else
+                rm -f "$CAPPID"
+                cap_log_loop &
+                echo $! > "$CAPPID"
+            fi
+        else
+            cap_log_loop &
+            echo $! > "$CAPPID"
+        fi
+        # --- Wi-Fi: wait for the interface ---
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [ -e /sys/class/net/wlan0 ] && break
+            sleep 1
+        done
+        if [ -e /sys/class/net/wlan0 ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
+            if [ -f "${WS03_PAIRING_FILE:-/etc/ws03_pairing}" ]; then
+                echo "ws03: pairing mode requested" >> "$LOG"
+                start_ap
+            elif has_ssid /etc/wpa_supplicant.conf; then
+                echo "ws03: using saved Wi-Fi from flash" >> "$LOG"
+                start_sta
+            elif import_sd_wifi && has_ssid /etc/wpa_supplicant.conf; then
+                echo "ws03: using Wi-Fi imported from the SD card" >> "$LOG"
+                start_sta
+            else
+                echo "ws03: no Wi-Fi config, starting setup AP" >> "$LOG"
+                start_ap
+            fi
+        fi
+        start_daemons
+        start_rtsp_supervisor
+        start_wifi_watchdog
+    ) >> "$LOG" 2>&1 &
+}
+
+# Wait for ak_rtsp to leave: stop() runs at shutdown and before a video-module
+# unload, and ak_rtsp spends up to ~900 ms parking the IR-cut, so the old blind
+# `sleep 1` could leave it alive for the next rmmod/restart (EBUSY). BusyBox
+# sleep takes a fractional argument on this image (CONFIG_FEATURE_FANCY_SLEEP),
+# so this polls 5 s at 0.2 s. 0 = gone, 1 = still alive.
+wait_ak_rtsp_gone() {
+    local i=0
+    while [ "$i" -lt 25 ]; do
+        pidof ak_rtsp >/dev/null 2>&1 || return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pidof ak_rtsp >/dev/null 2>&1 && return 1
+    return 0
+}
+
+stop() {
+    # The OTA driver runs "S95ws03 stop" before sysupgrade. Stop the link
+    # watchdog before the other services so it cannot act on their teardown.
+    if [ -f "$WIFIWDPID" ]; then
+        kill "$(cat "$WIFIWDPID")" 2>/dev/null
+        rm -f "$WIFIWDPID"
+    fi
+    if [ -f "$SUPPID" ]; then
+        kill "$(cat "$SUPPID")" 2>/dev/null
+        rm -f "$SUPPID"
+    fi
+    if [ -f "$CAPPID" ]; then
+        kill "$(cat "$CAPPID")" 2>/dev/null
+        rm -f "$CAPPID"
+    fi
+    # Backstop for anything the pidfile kill missed (e.g. no pidfile after a crash).
+    killall ak_rtsp ws03-buttond ws03-motor ws03-dnsd 2>/dev/null
+    wait_ak_rtsp_gone || echo "ws03: ak_rtsp still running 5 s after stop" >> "$LOG"
+    [ -x /usr/bin/ws03-audio ] && /usr/bin/ws03-audio amp off >/dev/null 2>&1
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    # stop() already waits for ak_rtsp, so no extra sleep here.
+    restart) stop; start ;;
+    wifi-apply) wifi_apply ;;
+    wifi-rejoin) wifi_rejoin ;;
+    ap-start) start_ap ;;
+    rtsp-restart) killall ak_rtsp 2>/dev/null ;;
+    *) echo "Usage: $0 {start|stop|restart|wifi-apply|wifi-rejoin|ap-start|rtsp-restart}"; exit 1 ;;
+esac

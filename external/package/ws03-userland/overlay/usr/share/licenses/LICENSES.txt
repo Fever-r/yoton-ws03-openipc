@@ -1,0 +1,33 @@
+Licences and copyright notices in this image
+============================================
+
+This directory travels with the ak3918av130_ws03_lite root filesystem. It is
+here because MIT asks that its copyright line and permission text accompany the
+copy, GPL-2.0 and GPL-3.0 ask that their texts be conveyed with the binaries,
+and GPLv3 section 5(d) asks an interactive interface to show Appropriate Legal
+Notices -- the web panel does, at /cgi-bin/ws03/licenses.cgi.
+
+  THIRD_PARTY_NOTICES.md              component -> licence -> copyright -> upstream source.
+                                      Start here: it is the map for everything below.
+  LICENSES.txt                        this file
+  GPL-2.0.txt                         GNU GPL v2: linux, busybox, wireless_tools,
+                                      uboot-tools, atbm606x, sensor_sc4336,
+                                      sensor_sc3336, and Buildroot's skeleton-init-*,
+                                      initscripts and urandom-scripts
+  GPL-3.0.txt                         GNU GPL v3: onvif_simple_server and wsd_simple_server
+  MIT-ws03.txt                        MIT: the web panel, its CGI helpers and the
+                                      control tools built from ws03-userland
+  MIT-ak_rtsp.txt                     MIT: ak_rtsp. Carries FluxAlchemist's notice for
+                                      the streaming code this project started from,
+                                      and this project's notice for the rest
+  Apache-2.0-or-GPL-2.0-mbedtls.txt   Mbed TLS, dual-licensed; this image takes it
+                                      under Apache-2.0
+
+The two components that are not open source -- the Anyka kernel modules and the
+ISP tuning profile -- are described in THIRD_PARTY_NOTICES.md section 4. They
+are disclosed, not warranted.
+
+Every licence text Buildroot collected for the packages in this image, one
+directory per package, is in legal-info/licenses/ of the release these images
+are published from. That release also carries the corresponding source, the
+patches applied to it and the build configuration.

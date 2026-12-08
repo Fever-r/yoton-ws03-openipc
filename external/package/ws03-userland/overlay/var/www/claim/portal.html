@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url=/">
+<title>WS03 setup</title>
+<!-- S85ws03httpd's E404 page while the camera is unclaimed. On the setup AP,
+     ws03-dnsd sends every name here, so a phone's connectivity check (Android
+     /generate_204, Apple /hotspot-detect.html, Windows /connecttest.txt) gets
+     this 404 instead of the reply it expects and opens its sign-in sheet,
+     which then lands on the setup page. Relative "/" so it also behaves when
+     the camera is reached by name or IP on a LAN. -->
+</head><body style="background:#0b0f14;color:#e6edf3;font:14px system-ui,sans-serif;padding:24px">
+<p><a href="/" style="color:#2f81f7">Open the WS03 camera setup page</a></p>
+<script>location.replace('/');</script>
+</body></html>

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+. /usr/lib/ws03/claim-common.sh
+
+/etc/init.d/S96onvifserver stop
+umask 077
+exec 9>"$WS03_CLAIM_LOCK"
+flock -x 9
+
+# An upgraded image may still have ov6's released /bin/sh in the overlay.
+# Repair the login gate before making the password blank.
+tmp=$(mktemp /etc/.passwd.reset.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+awk -F: -v OFS=: '
+	$1 == "root" && NF == 7 { $7 = "/usr/sbin/openipc-claim"; found++ }
+	{ print } END { if (found != 1) exit 1 }' /etc/passwd >"$tmp"
+chmod 0644 "$tmp"
+fsync "$tmp"
+mv -f "$tmp" /etc/passwd
+sync
+
+ws03_onvif_credentials
+tmp=$(mktemp "$WS03_SHADOW.XXXXXX")
+awk -F: -v OFS=: '
+	$1 == "root" && NF >= 3 { $2 = ""; found++ }
+	{ print } END { if (found != 1) exit 1 }' "$WS03_SHADOW" >"$tmp"
+fsync "$tmp"
+rm -f /tmp/ws03_claim_pending /tmp/ws03_claim_done /tmp/ws03csrf
+mv -f "$tmp" "$WS03_SHADOW"
+sync

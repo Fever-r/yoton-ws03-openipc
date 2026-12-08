@@ -1,0 +1,49 @@
+#!/bin/sh
+# ONVIF upstream passes sanitized values in the environment, never as shell.
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+CTL=/usr/bin/ws03ctl
+
+apply_picture() {
+	[ -n "$2" ] || return 0
+	case "$2" in *[!0-9.]*|*.*.*) return 1 ;; esac
+	[ "${#2}" -le 6 ] || return 1
+	v=$(awk -v x="$2" 'BEGIN { if (x<0 || x>1) exit 1; printf "%.0f", x*100-50 }') || return 1
+	"$CTL" set "$1" "$v" $save >/dev/null
+}
+
+case "$1" in
+	get)
+		timeout 2 /usr/bin/ws03-ctrl LIST | awk -F= '
+			/^isp\.(brightness|contrast|saturation|sharpness)=/ && $2 ~ /^-?[0-9]+$/ { a[$1]=($2+50)/100 }
+			/^night.state=/ { night=$2 }
+			/^wb.mode=/ { wb=$2 }
+			/^ae.enabled=/ { ae=$2 }
+			END {
+				if (length(a) != 4 || (night!="day" && night!="night" && night!="night_no_ir") ||
+				    (wb!="auto" && wb!="manual") || ae !~ /^[01]$/) exit 1
+				printf "%.3f %.3f %.3f %.3f %d %d %d\n", a["isp.brightness"], a["isp.contrast"],
+				    a["isp.saturation"], a["isp.sharpness"], night=="day", wb=="auto", ae
+			}' ;;
+	set)
+		[ -z "${ONVIF_IMAGING_AUTO_FOCUS_MODE:-}" ] || exit 1
+		case "${ONVIF_IMAGING_WIDE_DYNAMIC_RANGE:-}" in ''|OFF) ;; *) exit 1 ;; esac
+		save=
+		[ "${ONVIF_IMAGING_PERSIST:-}" != 1 ] || save=--save
+		apply_picture isp.brightness "${ONVIF_IMAGING_BRIGHTNESS:-}" &&
+		apply_picture isp.contrast "${ONVIF_IMAGING_CONTRAST:-}" &&
+		apply_picture isp.saturation "${ONVIF_IMAGING_COLOR_SATURATION:-}" &&
+		apply_picture isp.sharpness "${ONVIF_IMAGING_SHARPNESS:-}" || exit 1
+		case "${ONVIF_IMAGING_IRCUT_FILTER:-}" in
+			ON) "$CTL" set night.mode day $save >/dev/null || exit 1 ;;
+			OFF) "$CTL" set night.mode night $save >/dev/null || exit 1 ;;
+		esac
+		case "${ONVIF_IMAGING_WHITE_BALANCE:-}" in
+			AUTO) "$CTL" set wb.mode auto $save >/dev/null || exit 1 ;;
+			MANUAL) "$CTL" set wb.mode manual $save >/dev/null || exit 1 ;;
+		esac
+		case "${ONVIF_IMAGING_EXPOSURE:-}" in
+			AUTO) "$CTL" set ae.enabled 1 $save >/dev/null || exit 1 ;;
+			MANUAL) "$CTL" set ae.enabled 0 $save >/dev/null || exit 1 ;;
+		esac ;;
+	*) exit 64 ;;
+esac

@@ -1,0 +1,462 @@
+#!/bin/sh
+# ws03ctl - unified control CLI for the WS03 camera (wraps ak_rtsp's 127.0.0.1:8091 socket,
+# ws03-motor, ws03-led, ws03-hwinfo). BusyBox ash only. UNTESTED on camera.
+#
+#   ws03ctl status [--hw]        aggregate JSON (ctl + motor + led + sd + rtsp urls [+ hwinfo])
+#   ws03ctl hw                   ws03-hwinfo --json passthrough
+#   ws03ctl get <key>            print value
+#   ws03ctl set <key> <val> [--save]   set live; --save persists to /etc/ws03.conf
+#   rtsp.auth on|off and mains.hz 50|60 are save-only (next streamer start).
+#   ws03ctl apply                apply /etc/ws03.conf, then the per-sensor
+#                                files, then the SD card ones (see cmd_apply)
+#   ws03ctl reset                clear saved settings and restart ak_rtsp (defaults)
+#   ws03ctl snap [/abs/out.jpg]  JPEG snapshot (default /tmp/snap.jpg)
+#   ws03ctl night <sub> [--save] sub = on|off|toggle|auto|ircut|light|learn|status
+#                                (learn --save stores both learned IR fingerprint values)
+#   ws03ctl metrics              Prometheus text exposition from ak_rtsp (METRICS)
+
+CTRL=/usr/bin/ws03-ctrl
+CONF=/etc/ws03.conf
+SD=/mnt/mmcblk0p1
+SDCONF=$SD/ws03.conf
+
+# Active sensor module -> profile name, empty when none is loaded. Same test
+# ak_rtsp and S95ws03 use, so all three agree on which per-sensor file applies.
+SENSOR=
+if [ -d /sys/module/sensor_sc3336 ]; then
+	SENSOR=sc3336
+elif [ -d /sys/module/sensor_sc4336 ]; then
+	SENSOR=sc4336
+fi
+
+die() { echo "ERR $*" >&2; exit 1; }
+
+inrange() { # val min max
+	case "$1" in ''|-|*[!0-9-]*|*?-*) return 1 ;; esac
+	[ ${#1} -le 9 ] || return 1
+	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+# ---- NV baseline value shapes (Phase C) ------------------------------------------------------
+# ak_rtsp's control.c parses night.* in fixed point: decimals are milli-units
+# ("0.05" -> 50, "-75.160" -> -75160, a bare "50" -> 50) and night.lat/lon/angles
+# are milli-degrees. These helpers accept exactly what control.c accepts, checked
+# with glob patterns only (no eval, no shell words), so a conf line or a WebUI
+# value can never become code.
+isdec() { # signed decimal or integer: [-]D+[.D+], <= 3 decimals, no other characters
+	case "$1" in ''|*[!0-9.-]*) return 1 ;; esac
+	[ ${#1} -le 12 ] || return 1
+	_nv_r=$1
+	case "$_nv_r" in -*) _nv_r=${_nv_r#-} ;; esac
+	case "$_nv_r" in ''|.*|*.|*.*.*) return 1 ;; esac
+	_nv_i=${_nv_r%%.*}
+	case "$_nv_i" in ''|*[!0-9]*) return 1 ;; esac
+	[ ${#_nv_i} -le 6 ] || return 1
+	case "$_nv_r" in
+	*.*) _nv_f=${_nv_r#*.}
+		case "$_nv_f" in ''|*[!0-9]*) return 1 ;; esac
+		[ ${#_nv_f} -le 3 ] || return 1 ;;
+	esac
+	return 0
+}
+
+milli() { # isdec-validated value -> signed milli-units (0.050 -> 50, -75.16 -> -75160)
+	case "$1" in -*) _nv_s=-; _nv_r=${1#-} ;; *) _nv_s=; _nv_r=$1 ;; esac
+	_nv_i=${_nv_r%%.*}
+	case "$_nv_r" in *.*) _nv_f=${_nv_r#*.} ;; *) _nv_f= ;; esac
+	case ${#_nv_f} in
+	0) _nv_f=000 ;;
+	1) _nv_f=${_nv_f}00 ;;
+	2) _nv_f=${_nv_f}0 ;;
+	esac
+	# strip leading zeros so $(( )) cannot read the digits as octal
+	_nv_ii=$_nv_i; while :; do case "$_nv_ii" in 0?*) _nv_ii=${_nv_ii#0} ;; *) break ;; esac; done
+	_nv_ff=$_nv_f; while :; do case "$_nv_ff" in 0?*) _nv_ff=${_nv_ff#0} ;; *) break ;; esac; done
+	_nv_m=$(( ${_nv_ii:-0} * 1000 + ${_nv_ff:-0} ))
+	[ "$_nv_s" = - ] && _nv_m=$((- _nv_m))
+	printf '%s' "$_nv_m"
+}
+
+inmilli() { # val min_milli max_milli
+	isdec "$1" || return 1
+	_nv_m=$(milli "$1") || return 1
+	[ "$_nv_m" -ge "$2" ] && [ "$_nv_m" -le "$3" ]
+}
+
+ishhmm() { # "HH:MM" (00-23:00-59), or a bare minute count 0..1439 as control.c also allows
+	case "$1" in
+	[0-2][0-9]:[0-5][0-9])
+		_nv_h=${1%%:*}
+		_nv_h=${_nv_h#0}
+		[ "${_nv_h:-0}" -le 23 ] ;;
+	*[!0-9]*|'') return 1 ;;
+	*) inrange "$1" 0 1439 ;;
+	esac
+}
+
+valid() { # key val -> 0 if the pair is allowed (mirrors ak_rtsp control.c)
+	case "$1" in
+	rtsp.auth) case "$2" in on|off) return 0 ;; esac; return 1 ;;
+	mains.hz) case "$2" in 50|60) return 0 ;; esac; return 1 ;;
+	ae.enabled|ae.log|isp.flip|isp.mirror|audio.mute|audio.voice_filter|audio.notch)
+		case "$2" in 0|1) return 0 ;; esac; return 1 ;;
+	isp.brightness|isp.contrast|isp.saturation|isp.sharpness) inrange "$2" -50 50 ;;
+	audio.gain) inrange "$2" -20 20 ;;
+	audio.gate_level) inrange "$2" 0 4096 ;;
+	audio.mic_gain) inrange "$2" 0 7 ;;
+	ae.stable_range|ae.hold_range|ae.speed|ae.exp_max|wb.rgain|wb.ggain|wb.bgain|\
+	night.trigger_hw_exp|night.day_hw_exp|night.confirm_samples|night.lock_ms)
+		inrange "$2" 0 999999999 ;;
+	wb.mode) case "$2" in auto|manual) return 0 ;; esac; return 1 ;;
+	night.mode) case "$2" in auto|day|night|night_no_ir) return 0 ;; esac; return 1 ;;
+	ir.led) case "$2" in auto|on|off) return 0 ;; esac; return 1 ;;
+	audio.codec) case "$2" in pcmu|pcma|l16|off) return 0 ;; esac; return 1 ;;
+	# --- NV baseline: booleans (control.c parse_bool: 0/1/on/off/yes/no/true/false) ---
+	night.enabled|night.use_relative_exp|night.sensor_invert|night.color_to_gray)
+		case "$2" in 0|1|on|off|yes|no|true|false) return 0 ;; esac; return 1 ;;
+	# --- NV baseline: enums (exact control.c lists) ---
+	night.switch_by)
+		case "$2" in manual|gpio|gain|adc|picture|sun|clock|picture_near_sun|picture_near_clock) return 0 ;; esac; return 1 ;;
+	night.day_source) case "$2" in color|color_or_exp|exp) return 0 ;; esac; return 1 ;;
+	night.fail_safe) case "$2" in day|night) return 0 ;; esac; return 1 ;;
+	# --- NV baseline: integer ranges (control.c nv_set) ---
+	night.exp_pct) inrange "$2" 1 100 ;;
+	night.ae_ceiling) inrange "$2" 1 1000000 ;;
+	night.total_gain_max) inrange "$2" 0 16777216 ;;
+	night.starve_lum) inrange "$2" 0 255 ;;
+	night.color_day_pct) inrange "$2" 0 100 ;;
+	night.auto_night_delay|night.auto_day_delay) inrange "$2" 0 86400 ;;
+	night.transition_ms) inrange "$2" 0 5000 ;;
+	night.monitor_delay) inrange "$2" 1 3600 ;;
+	night.window_minutes) inrange "$2" 0 720 ;;
+	night.sensor_gpio) inrange "$2" -1 255 ;;
+	night.adc_channel) inrange "$2" 0 2 ;;
+	night.min_threshold|night.max_threshold) inrange "$2" 0 65535 ;;
+	# --- NV baseline: schedule ---
+	night.night_from|night.day_from) ishhmm "$2" ;;
+	# --- NV baseline: signed decimals, fixed point ---
+	night.color_block_dist) inmilli "$2" 0 1000 ;;
+	night.ir_fp_rg|night.ir_fp_bg) inmilli "$2" 1 4000 ;;
+	night.lat) inmilli "$2" -90000 90000 ;;
+	night.lon) inmilli "$2" -180000 180000 ;;
+	night.sun_night_angle|night.sun_day_angle) inmilli "$2" -90000 90000 ;;
+	*) return 1 ;;
+	esac
+}
+
+valid_key() { # readable keys: every settable key plus the read-only telemetry
+	case "$1" in
+	night.state|ae.hw_exp|ae.a_gain|ae.lum|mains.hz|video.fps|\
+	ae.d_gain|ae.isp_d_gain|ae.total_gain|night.total_gain|night.lum|\
+	night.non_ir_pct|night.b9_rg|night.b9_bg|night.b9_dist|night.exp_spent_pct|\
+	night.flips_1h|night.flap_penalty|night.day_raise_pct|night.source|night.window_closed|\
+	night.ircut_drives_day|night.ircut_drives_night|night.ircut_drives_skipped|\
+	night.probe_verdict|night.auto_pending|night.auto_dwell|night.auto_streak|\
+	night.failsafe_total|night.fingerprint_age|night.sun_elevation|\
+	night.since_transition|night.transitions_day|night.transitions_night|\
+	sensor.name|sensor.line_rate|sensor.in_width|sensor.in_height|sensor.isp_conf|\
+	audio.profile|\
+	venc.ch0_seq_gaps|venc.ch1_seq_gaps|venc.ch0_ts_gaps|venc.ch1_ts_gaps|\
+	venc.ch0_drops|venc.ch1_drops)
+		return 0 ;;
+	esac
+	case "$1" in *[!a-z0-9_.]*|'') return 1 ;; esac
+	# Probe one valid value per shape; `valid` stays the single source of truth.
+	for _nv_p in 0 1 auto day pcmu on 0.050 20:00 picture color; do
+		valid "$1" "$_nv_p" && return 0
+	done
+	return 1
+}
+
+strip_val() { # "OK k=v" | "k=v" | "v" -> v
+	l=$1
+	l=${l#OK }
+	case "$l" in *=*) l=${l#*=} ;; esac
+	echo "$l"
+}
+
+cmd_get() {
+	valid_key "$1" || die "unknown key"
+	out=$($CTRL GET "$1") || { echo "$out"; exit 1; }
+	strip_val "$out"
+}
+
+save_conf() { # key val
+	[ -f "$CONF" ] || : > "$CONF" || die "cannot create $CONF"
+	tmp="$CONF.tmp.$$"
+	awk -v k="$1" -v v="$2" '
+		{ n = index($0, "="); if (n > 0 && substr($0, 1, n - 1) == k) { if (!d) { print k "=" v; d = 1 } next } print }
+		END { if (!d) print k "=" v }' "$CONF" > "$tmp" && mv "$tmp" "$CONF" || { rm -f "$tmp"; die "save failed"; }
+	sync
+}
+
+cmd_set() {
+	k=$1 v=$2 save=0
+	[ "$3" = "--save" ] && save=1
+	valid "$k" "$v" || die "invalid key/value"
+	case "$k" in
+	rtsp.auth|mains.hz)
+		[ "$save" = 1 ] || die "$k requires --save; restart ak_rtsp to apply"
+		save_conf "$k" "$v"
+		echo "SAVED $k=$v (restart ak_rtsp to apply)"
+		exit 0
+		;;
+	esac
+	out=$($CTRL SET "$k" "$v") || { echo "$out"; exit 1; }
+	echo "$out"
+	[ $save = 1 ] && save_conf "$k" "$v" && echo "SAVED $k=$v"
+	exit 0
+}
+
+wait_ctl() {
+	i=0
+	while [ $i -lt 40 ]; do
+		$CTRL -t 1000 GET ae.enabled >/dev/null 2>&1 && return 0
+		i=$((i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+apply_file() {
+	[ -r "$1" ] || return 0
+	tr -d '\r' < "$1" | while IFS== read -r k v; do
+		case "$k" in ''|'#'*|rtsp.auth|mains.hz|ptz.swap_hv|ptz.flip_pan|ptz.flip_tilt|ptz.speed) continue ;; esac
+		if valid "$k" "$v"; then
+			$CTRL SET "$k" "$v" >/dev/null 2>&1 || logger -t ws03ctl "apply failed: $k=$v"
+		else
+			logger -t ws03ctl "apply skipped invalid: $k"
+		fi
+	done
+}
+
+cmd_apply() {
+	wait_ctl || die "ak_rtsp control socket not up"
+	# Precedence, lowest first, so a later file overrides an earlier one:
+	#   /etc/ws03.conf  ->  /etc/ws03.<sensor>.conf
+	#   -> $SD/ws03.conf -> $SD/ws03.<sensor>.conf
+	# Startup-only keys are skipped in all four files. The per-sensor files
+	# are optional.
+	apply_file "$CONF"
+	[ -n "$SENSOR" ] && apply_file "/etc/ws03.$SENSOR.conf"
+	if mountpoint -q "$SD"; then
+		apply_file "$SDCONF"
+		[ -n "$SENSOR" ] && apply_file "$SD/ws03.$SENSOR.conf"
+	fi
+	echo "OK applied"
+}
+
+cmd_reset() {
+	[ -f "$SDCONF" ] && mountpoint -q "$SD" && mv "$SDCONF" "$SDCONF.bak"
+	cat > "$CONF" <<'EOF'
+# /etc/ws03.conf - saved ws03ctl overrides, one key=value per line.
+# Applied at boot by `ws03ctl apply`. Example:  isp.brightness=10
+EOF
+	sync
+	if [ -x /etc/init.d/S95ws03 ]; then
+		/etc/init.d/S95ws03 rtsp-restart
+	fi
+	echo "OK reset"
+}
+
+# ---- status aggregation --------------------------------------------------------------------
+# status.cgi runs this once per WebUI poll on a single-core ARM926, so the fork count is the
+# cost that matters (Audit B F3: 25 forks/execs per poll was 546 ms). Rules kept here:
+#   * an absent binary costs NOTHING: `[ -x ]` before any `$( )`/timeout/exec (ws03-sdrec is
+#     absent on a stock image and used to cost three processes per poll);
+#   * a stopped recorder costs one df, not the recorder shell: with no
+#     /var/run/ws03-sdrec.pid the idle object is built here (see sdrec_json);
+#   * no `awk` where the shell can cut the field (parameter expansion, no process);
+#   * the output schema is byte-identical, because ws03.html and tools/dev_frontend read it.
+
+json_obj() { # <timeout-s> <bin> [args...] -> the binary's JSON object, or null
+	[ -x "$2" ] || { printf null; return 0; }
+	t=$1 b=$2
+	shift 2
+	o=$(timeout "$t" "$b" "$@" 2>/dev/null)
+	case "$o" in
+	'{'*'}')
+		# these binaries print one line each; a multi-line object is flattened, not truncated
+		case "$o" in
+		*'
+'*) printf '%s' "$o" | tr -d '\n' ;;
+		*) printf '%s' "$o" ;;
+		esac
+		;;
+	*) printf null ;;
+	esac
+}
+
+ctl_json() {
+	# Current ak_rtsp: LIST_JSON returns the whole tuning block as one JSON object in ONE
+	# write (control.c). One fork, no awk, and the streamer does one write instead of 85.
+	j=$($CTRL -t 3000 LIST_JSON 2>/dev/null)
+	case "$j" in
+	'{'*'}') printf '%s' "$j"; return 0 ;;
+	esac
+	# Older ak_rtsp answers "ERR unknown command LIST_JSON"; keep the LIST path so an image
+	# with an older streamer still reports the full tuning block.
+	$CTRL LIST 2>/dev/null | awk '
+		BEGIN { printf "{" }
+		{ n = index($0, "="); if (n < 2) next
+		  k = substr($0, 1, n - 1); v = substr($0, n + 1)
+		  gsub(/[^A-Za-z0-9_.]/, "", k)
+		  if (k == "") next
+		  gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); gsub(/[^ -~]/, "", v)
+		  if (c++) printf ","
+		  # integers and fixed-point decimals stay JSON numbers (night.lat=-75.160,
+		  # night.b9_rg=1.011); everything else, e.g. 20:00 or auto, is a string.
+		  if (v ~ /^-?[0-9]+$/ || v ~ /^-?[0-9]+\.[0-9]+$/) printf "\"%s\":%s", k, v
+		  else printf "\"%s\":\"%s\"", k, v }
+		END { printf "}" }'
+}
+
+ip_parse() { # <raw `ip -4 -o addr show wlan0` output> -> sets IP; no fork, no awk
+	IP=''
+	case "$1" in
+	*'inet '*) IP=${1#*inet }; IP=${IP%%/*}; IP=${IP%% *} ;;
+	esac
+}
+
+sd_json() { # same schema as before; df is read by the shell instead of a second awk
+	if mountpoint -q "$SD" 2>/dev/null; then
+		df -Pk "$SD" 2>/dev/null | {
+			read -r _ || { printf '{"mounted":true}'; exit 0; }
+			if read -r _fs tot _used avail _rest; then
+				printf '{"mounted":true,"total_mb":%d,"free_mb":%d}' $((tot / 1024)) $((avail / 1024))
+			else
+				printf '{"mounted":true}'
+			fi
+		}
+	else
+		printf '{"mounted":false}'
+	fi
+}
+
+# ---- SD recorder ---------------------------------------------------------------------------
+# ws03-userland/overlay/usr/bin/ws03-sdrec prints recording=false from its own cmd_status()
+# whenever /var/run/ws03-sdrec.pid is absent or names a dead process. Forking that shell (plus
+# its cat/df/ls/grep/awk) on every status poll for a stopped recorder was pure cost, so the
+# idle object is built here from shell builtins and one df. Keys and values mirror ws03-sdrec;
+# the three constants are copied from it (SD, DIR, FLOOR_MB).
+SDREC_PID=/var/run/ws03-sdrec.pid
+SDREC_DIR=$SD/ws03rec
+SDREC_FLOOR_MB=200
+
+sd_mounted_nofork() { # mountpoint -q "$SD" without the fork (the mount point has no spaces)
+	[ -r /proc/mounts ] || return 1
+	while read -r _dev _mp _rest; do
+		[ "$_mp" = "$SD" ] && return 0
+	done < /proc/mounts
+	return 1
+}
+
+sdrec_idle_json() { # `ws03-sdrec status` with nothing recording
+	_n=0
+	for _f in "$SDREC_DIR"/snap_*.jpg "$SDREC_DIR"/rec_*.mp4; do
+		[ -e "$_f" ] && _n=$((_n + 1))
+	done
+	if sd_mounted_nofork; then
+		# df -Pk: one header line then one data line, "fs total used avail capacity mount"
+		set -- $(df -Pk "$SD" 2>/dev/null)
+		while [ $# -gt 6 ]; do shift; done
+		if [ $# -eq 6 ]; then
+			printf '{"sd":true,"free_mb":%d,"floor_mb":%d,"recording":false,"mode":"","files":%d,"dir":"%s"}' \
+				$(($4 / 1024)) "$SDREC_FLOOR_MB" "$_n" "$SDREC_DIR"
+		else
+			printf '{"sd":true,"recording":false,"mode":"","files":%d,"dir":"%s"}' \
+				"$_n" "$SDREC_DIR"
+		fi
+	else
+		printf '{"sd":false,"floor_mb":%d,"recording":false,"mode":"","files":0}' "$SDREC_FLOOR_MB"
+	fi
+}
+
+sdrec_json() { # running recorder: ask it; stopped: the idle object, no recorder fork
+	if [ -e "$SDREC_PID" ]; then
+		json_obj 4 /usr/bin/ws03-sdrec status
+	else
+		sdrec_idle_json
+	fi
+}
+
+cmd_status() {
+	ipraw=$(ip -4 -o addr show wlan0 2>/dev/null)
+	ip_parse "$ipraw"
+	ip=$IP
+	ctl=$(ctl_json)
+	[ "$ctl" = "{}" ] && up=false || up=true
+	motor=null led=null rec=null
+	[ -x /usr/bin/ws03-motor ] && motor=$(json_obj 4 /usr/bin/ws03-motor status)
+	[ -x /usr/bin/ws03-led ] && led=$(json_obj 4 /usr/bin/ws03-led status)
+	[ -x /usr/bin/ws03-sdrec ] && rec=$(sdrec_json)
+	printf '{"ok":%s,"ip":"%s","ctl":%s,"motor":%s,"led":%s,"sd":%s,"rec":%s,' \
+		"$up" "$ip" "$ctl" "$motor" "$led" "$(sd_json)" "$rec"
+	printf '"rtsp":{"main":"rtsp://%s:554/","sub":"rtsp://%s:554/sub"}' "$ip" "$ip"
+	[ "${1:-}" = "--hw" ] && printf ',"hw":%s' "$(json_obj 6 /usr/bin/ws03-hwinfo --json)"
+	printf '}\n'
+}
+
+cmd_snap() {
+	out=${1:-/tmp/snap.jpg}
+	case "$out" in /*) ;; *) die "output path must be absolute" ;; esac
+	case "$out" in *[!A-Za-z0-9_./-]*|*..*) die "bad characters in path" ;; esac
+	$CTRL -t 6000 SNAP "$out"
+}
+
+milli_to_dec() { # 1011 -> 1.011, -50 -> -0.050 (the form ws03.conf and control.c accept)
+	case "$1" in -*) _nv_s=-; _nv_a=${1#-} ;; *) _nv_s=; _nv_a=$1 ;; esac
+	_nv_a=${_nv_a#0}; _nv_a=${_nv_a:-0}
+	printf '%s%d.%03d' "$_nv_s" $((_nv_a / 1000)) $((_nv_a % 1000))
+}
+
+NIGHT_SUBS='on off toggle auto ircut light learn status'
+cmd_night() { # <sub> [--save]
+	sub=${1:-} save=0
+	[ "${2:-}" = "--save" ] && save=1
+	case " $NIGHT_SUBS " in
+	*" $sub "*) ;;
+	*) die "usage: ws03ctl night <on|off|toggle|auto|ircut|light|learn|status> [--save]" ;;
+	esac
+	out=$($CTRL -t 7000 NIGHT "$sub") || { echo "$out"; exit 1; }
+	echo "$out"
+	# learn answers "OK ir_fp_rg=<milli> ir_fp_bg=<milli>"; the live engine already
+	# holds them, --save only persists the pair so the next boot keeps it.
+	if [ "$sub" = learn ] && [ $save = 1 ]; then
+		case "$out" in
+		'OK ir_fp_rg='*' ir_fp_bg='*)
+			rg=${out#OK ir_fp_rg=}; rg=${rg%% *}
+			bg=${out##* ir_fp_bg=}
+			case "$rg" in ''|*[!0-9]*) die "learn reply not parsed: $out" ;; esac
+			case "$bg" in ''|*[!0-9]*) die "learn reply not parsed: $out" ;; esac
+			rg=$(milli_to_dec "$rg")
+			bg=$(milli_to_dec "$bg")
+			valid night.ir_fp_rg "$rg" && valid night.ir_fp_bg "$bg" \
+				|| die "learned fingerprint out of range: $rg / $bg"
+			save_conf night.ir_fp_rg "$rg"
+			save_conf night.ir_fp_bg "$bg"
+			echo "SAVED night.ir_fp_rg=$rg night.ir_fp_bg=$bg" ;;
+		esac
+	fi
+	exit 0
+}
+
+cmd_metrics() {
+	$CTRL -t 6000 METRICS || { echo "ERR metrics unavailable (ak_rtsp control socket)"; exit 1; }
+}
+
+case "$1" in
+status) shift; cmd_status "$@" ;;
+hw) exec timeout 6 /usr/bin/ws03-hwinfo --json ;;
+get) [ $# -eq 2 ] || die "usage: ws03ctl get <key>"; cmd_get "$2" ;;
+set) { [ $# -eq 3 ] || { [ $# -eq 4 ] && [ "$4" = "--save" ]; }; } || die "usage: ws03ctl set <key> <val> [--save]"
+	shift; cmd_set "$@" ;;
+apply) cmd_apply ;;
+reset) cmd_reset ;;
+snap) cmd_snap "$2" ;;
+night) shift
+	[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: ws03ctl night <on|off|toggle|auto|ircut|light|learn|status> [--save]"
+	cmd_night "$@" ;;
+metrics) cmd_metrics ;;
+*) echo "usage: ws03ctl {status [--hw]|hw|get k|set k v [--save]|apply|reset|snap [out.jpg]|night sub [--save]|metrics}" >&2; exit 64 ;;
+esac

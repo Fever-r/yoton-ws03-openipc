@@ -1,0 +1,37 @@
+sensor_sc4336: GPL-2.0 driver for the Yoton WS03's SmartSens SC4336.
+
+One built-in mode, 2304x1296 RAW10 over 2-lane MIPI, up to 30 fps. Every
+register value it writes is in this source: the OpenIPC/openingenic T31
+init list (sc4336_regs.h), then a centred 2304x1296 output window and a
+frame length computed in sc4336.c. The AV130 ISP drives MCLK at 24 MHz,
+so that list's 126 MHz design pixel clock runs at 112 MHz here (measured):
+vts = 112000000 / (2800 * fps). 30 fps is VTS 1333 (37 blanking
+lines above 1296). The only VTS clamp is [1, 0x7fff], so 1333 is
+accepted. 26 was a policy clamp, not a measured silicon limit.
+
+A sensor init list sent by userspace (AK_SENSOR_SET_INIT) is ignored with
+one log line and the ioctl returns 0; nothing from it is read or written.
+
+Built here, in the WS03 userland package, against this build's own kernel
+tree (output/build/linux-custom), so the module's vermagic is the one the
+image's kernel reports and it loads with insmod/modprobe.
+
+Files: sc4336.c, sc4336_ae.h, sc4336_i2c.h, sc4336_regs.h, Kbuild.
+ak_i2c.symvers names the one symbol ak_i2c exports rather than vmlinux
+(ak_i2c_xfer_in_irqctx); CONFIG_MODVERSIONS is off, so its CRC is 0.
+
+Licence: GPL-2.0 only. Sources, each GPL version 2: Ingenic T31 sc4336.c
+from OpenIPC/openingenic (init list, HTS register; Copyright Ingenic
+Semiconductor), Rockchip sc4336.c (gain/exposure split, flip bits;
+Copyright Rockchip Electronics), Anyka sc3332.c (driver skeleton; Copyright
+anyka). Their notices are kept in sc4336.c and sc4336_regs.h.
+
+Not shipped from a camera: no factory .ko, no ISP tuning file. The
+installed module is /lib/modules/<kver>/anyka/sensor_sc4336.ko.
+
+Flip/mirror is register 0x3221. The openingenic list writes 0x66
+(flip and mirror both set). ak_isp's SET_FLIP_MIRROR, applied after
+init, is the runtime value. A 180 degree picture from a donor ISP
+file is corrected by ws03ctl set isp.flip 1 and set isp.mirror 1,
+which updates this register and the ISP Bayer order together.
+See README.md for the 2026-11-29 isp_sc2331x observation.
