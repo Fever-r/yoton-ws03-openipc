@@ -1,0 +1,29 @@
+--- a/onvif_simple_server.c
++++ b/onvif_simple_server.c
+@@ -40,9 +40,9 @@
+ #include "utils.h"
+ #include "log.h"
+
+-#define DEFAULT_CONF_FILE "/etc/onvif_simple_server.conf"
++#define DEFAULT_CONF_FILE "/etc/onvif.conf"
+ #define DEFAULT_JSON_CONF_FILE "/etc/onvif_simple_server.json"
+-#define DEFAULT_LOG_FILE "/var/log/onvif_simple_server.log"
+-#define DEBUG_FILE "/tmp/onvif_simple_server.debug"
++#define DEFAULT_LOG_FILE "/tmp/onvif.log"
++#define DEBUG_FILE "/tmp/onvif.debug"
+ 
+ #define ROTATION_LOG_LENGTH 3
+--- a/wsd_simple_server.c
++++ b/wsd_simple_server.c
+@@ -42,9 +42,9 @@
+ #define PORT 3702
+ #define TYPE "NetworkVideoTransmitter"
+ 
+-#define DEFAULT_LOG_FILE     "/var/log/wsd_simple_server.log"
+-#define DEFAULT_TEMPLATE_DIR "/etc/wsd_simple_server"
++#define DEFAULT_LOG_FILE     "/tmp/wsd.log"
++#define DEFAULT_TEMPLATE_DIR "/var/www/onvif/wsd_files"
+ 
+ #define RECV_BUFFER_LEN 4096
+
+ /* Largest UDP payload that fits one datagram at the IPv6 minimum MTU (1280). */

@@ -1,0 +1,105 @@
+--- a/onvif_simple_server.h
++++ b/onvif_simple_server.h
+@@ -88,3 +88,4 @@
+     char *move_up;
+     char *move_down;
++    char *move_continuous;
+     char *move_in;
+@@ -185,3 +186,4 @@
+     // Imaging service
+     char *imaging_set_command;       /* SetImagingSettings hook; NULL = op not supported */
++    char *imaging_get_command;       /* prints B C S Sh IR WB AE */
+     char *imaging_focus_command;     /* Move/Stop focus hook; NULL = no focus control */
+--- a/conf.c
++++ b/conf.c
+@@ -608,3 +608,8 @@
+                     return -2;
+             }
++        } else if (strcasecmp(param, "move_continuous") == 0) {
++            if (service_ctx.ptz_node.enable == 1) {
++                if (dup_str(&service_ctx.ptz_node.move_continuous, value) != 0)
++                    return -2;
++            }
+         } else if (strcasecmp(param, "move_in") == 0) {
+@@ -769,3 +774,6 @@
+             if (dup_str(&service_ctx.imaging_set_command, value) != 0)
+                 return -2;
++        } else if (strcasecmp(param, "imaging_get_command") == 0) {
++            if (dup_str(&service_ctx.imaging_get_command, value) != 0)
++                return -2;
+         } else if (strcasecmp(param, "imaging_focus_command") == 0) {
+@@ -1724,2 +1732,3 @@
+         if (service_ctx.ptz_node.move_down != NULL) free(service_ctx.ptz_node.move_down);
++        free(service_ctx.ptz_node.move_continuous);
+         if (service_ctx.ptz_node.move_in != NULL) free(service_ctx.ptz_node.move_in);
+@@ -1762,2 +1771,3 @@
+     if (service_ctx.imaging_set_command != NULL) free(service_ctx.imaging_set_command);
++    free(service_ctx.imaging_get_command);
+     if (service_ctx.imaging_focus_command != NULL) free(service_ctx.imaging_focus_command);
+--- a/ptz_service.c
++++ b/ptz_service.c
+@@ -516,7 +516,21 @@
+             z = get_attribute(node, "x");
+         }
+     }
+ 
++    if (service_ctx.ptz_node.move_continuous != NULL && (x != NULL || y != NULL)) {
++        dx = x ? atof(x) : 0;
++        dy = y ? atof(y) : 0;
++        if (!(dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1)) {
++            send_action_failed_fault("ptz_service", -9);
++            return -9;
++        }
++        snprintf(sys_command, sizeof(sys_command), service_ctx.ptz_node.move_continuous, dx, dy);
++        if (run_command(sys_command) != 0) {
++            send_action_failed_fault("ptz_service", -9);
++            return -9;
++        }
++        x = y = NULL; /* both axes were applied together */
++    }
+     if (x != NULL) {
+         dx = atof(x);
+ 
+--- a/imaging_service.c
++++ b/imaging_service.c
+@@ -94,6 +94,25 @@
+     char brightness[16], contrast[16], saturation[16], sharpness[16], focus[96] = "";
+ 
+     if (check_video_source_token(get_element("VideoSourceToken", "Body")) != 0)
+         return -1;
++    if (service_ctx.imaging_get_command != NULL) {
++        char out[128], extra;
++        double b, c, s, sh;
++        int ir, wb, ae;
++        if (spawn_capture(service_ctx.imaging_get_command, out, sizeof(out), 2) <= 0 ||
++                sscanf(out, "%lf %lf %lf %lf %d %d %d %c", &b, &c, &s, &sh, &ir, &wb, &ae, &extra) != 7 ||
++                !(b >= 0 && b <= 1 && c >= 0 && c <= 1 && s >= 0 && s <= 1 && sh >= 0 && sh <= 1) ||
++                (unsigned)ir > 1 || (unsigned)wb > 1 || (unsigned)ae > 1) {
++            send_action_failed_fault("imaging_service", -3);
++            return -3;
++        }
++        service_ctx.imaging_brightness = b;
++        service_ctx.imaging_contrast = c;
++        service_ctx.imaging_saturation = s;
++        service_ctx.imaging_sharpness = sh;
++        service_ctx.imaging_ircut_on = ir;
++        service_ctx.imaging_wb_auto = wb;
++        service_ctx.imaging_exposure_auto = ae;
++    }
+ 
+     if (has_focus())
+@@ -227,6 +244,14 @@
+         else
+             unsetenv(names[i]);
+     }
++    val = get_element("ForcePersistence", "Body");
++    if (val && strcmp(val, "true") && strcmp(val, "false") &&
++            strcmp(val, "1") && strcmp(val, "0"))
++        goto invalid;
++    if (val && (!strcmp(val, "true") || !strcmp(val, "1")))
++        setenv("ONVIF_IMAGING_PERSIST", "1", 1);
++    else
++        unsetenv("ONVIF_IMAGING_PERSIST");
+ 
+     if (run_command(service_ctx.imaging_set_command) != 0) {
+         send_action_failed_fault("imaging_service", -3);
