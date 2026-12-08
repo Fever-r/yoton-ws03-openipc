@@ -1,0 +1,16 @@
+# build area used by the Makefile
+/build/
+# Python
+__pycache__/
+*.pyc
+*.pyo
+/tools/ws03-flasher/dist/
+/tools/ws03-flasher/build/
+*.spec
+# never commit images, backups or dumps: releases carry images, backups stay with their owner
+*.bin
+*.img
+*.squashfs*
+uImage*
+*.dtb
+*.gz

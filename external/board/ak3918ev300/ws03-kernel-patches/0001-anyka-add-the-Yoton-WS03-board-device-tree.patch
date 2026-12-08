@@ -1,0 +1,179 @@
+From 0716a05fd14d7236e648b92e8b6227b492e2096c Mon Sep 17 00:00:00 2001
+From: WS03 board profile <ws03@localhost>
+Date: Fri, 27 Nov 2026 13:10:40 -0500
+Subject: [PATCH] anyka: add the Yoton WS03 board device tree
+
+The AV130 uImage appended ak3918av130-demb, the EVB. This camera's SD
+slot, sensor address, MIPI lane order and a handful of GPIOs differ.
+Select it with CONFIG_AK_OPENIPC_DTB="ak3918av130-ws03".
+
+Draft for a later upstream proposal. Not pushed.
+
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+index cdbdfa4..a6125b3 100644
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -3,7 +3,7 @@ ifeq ($(CONFIG_OF),y)
+ dtb-$(CONFIG_MACH_AK39EV330) += EVB_CBD_AK3918EV330_V1.0.0.dtb ak3918ev330-demb.dtb \
+ 	ak3918ev331-demb.dtb ak3918ev300-demb.dtb \
+ 	ak3918ev300-heimvision-pe3020w.dtb
+-dtb-$(CONFIG_MACH_AK3918AV130) += ak3918av130-demb.dtb
++dtb-$(CONFIG_MACH_AK3918AV130) += ak3918av130-demb.dtb ak3918av130-ws03.dtb
+ dtb-$(CONFIG_MACH_AK3918) += ak3918-demb.dtb ak3910-demb.dtb
+ dtb-$(CONFIG_MACH_AK3918EV200) += ak3918en080_v200.dtb ak3918ev200-demb.dtb \
+ 	ak3918en080_v200_lab.dtb
+diff --git a/arch/arm/boot/dts/ak3918av130-ws03.dts b/arch/arm/boot/dts/ak3918av130-ws03.dts
+new file mode 100644
+index 0000000..afe9409
+--- /dev/null
++++ b/arch/arm/boot/dts/ak3918av130-ws03.dts
+@@ -0,0 +1,146 @@
++/*
++ * Yoton WS03 (GV-AK130-PTZ-MAIN-V2.5): AK3918AV130, 64 MiB, 8 MiB SPI NOR,
++ * USB Wi-Fi, no Ethernet PHY. The OpenIPC EVB board
++ * (ak3918av130-demb.dts) with only the places this camera's wiring differs.
++ *
++ * Deltas are the ones already proven against the EVB blob (stage 6c.1 /
++ * kernel_move item 2b). Nothing here is a decompiled factory DTB: this file
++ * includes the tree's own board sources and overrides nodes by label.
++ *
++ * The 8 MiB map keeps OpenIPC's offsets (boot 256k, 64k, kernel 2048k at
++ * 0x50000, rootfs 5120k, rest rootfs_data) so the image this defconfig packs
++ * matches the partitions. The 64k at 0x40000 is named dtb and marked
++ * read-only: on this camera that is the vendor U-Boot's FDT slot, not an
++ * environment. Do not point fw_env.config at it.
++ */
++
++#include "ak3918av130-demb.dts"
++
++/ {
++	model = "Yoton WS03 (AK3918AV130)";
++	compatible = "yoton,ws03", "anyka,ak3918av130";
++
++	chosen {
++		bootargs = "console=ttySAK0,115200n8 root=/dev/mtdblock3 rootfstype=squashfs init=/init mem=64M memsize=64M mtdparts=spi-nor:256k(boot)ro,64k(dtb)ro,2048k(kernel),5120k(rootfs),-(rootfs_data)";
++	};
++};
++
++/*
++ * 31 MB DMA/ION reserve, as OpenIPC/linux#342 sets for the AV130: main and
++ * sub stream plus the JPEG pool need 31,977,472 bytes. Both nodes must agree.
++ * 0x81400000 + 0x1f00000 = 0x83300000, below the end of RAM with mem=64M
++ * (0x84000000) and clear of the only other reserved-memory child.
++ */
++&dma_reserved {
++	reg = <0x81400000 0x1f00000>;
++	size = <0x1f00000>;
++};
++
++&dma_reserved_heap {
++	base-address = <0x81400000>;
++	size = <0x1f00000>;
++};
++
++/*
++ * SD slot: card-detect is GPIO 10, slot power is GPIO 98. The EVB uses
++ * GPIO 9 and GPIO 50. GPIO 10 is also the EVB's IR LED, which is why leds
++ * are disabled below.
++ */
++&tf_det_pins {
++	anyka,pins = <XGPIO_010>;
++	anyka,function = <XGPIO_010_FUNC_GPIO10>;
++};
++
++&tf_en_pins {
++	anyka,pins = <XGPIO_098>;
++	anyka,function = <XGPIO_098_FUNC_GPIO98>;
++};
++
++&mmc1 {
++	detect-gpio = <&gpio XGPIO_010 1>;
++	power-pins = <&gpio XGPIO_098 1>;
++};
++
++/*
++ * GPIO 70 is the reset button. The EVB muxes it as AIN1 together with
++ * AIN0 (GPIO 71). Keep only AIN0.
++ */
++&saradc_pins {
++	anyka,pins = <XGPIO_071>;
++	anyka,function = <XGPIO_071_FUNC_AIN0>;
++};
++
++/*
++ * Sensor is at I2C address 0x30 and has no PWDN line. GPIO 18, the EVB's
++ * PWDN, is the IR-cut day coil; 0xffff is the tree's "no such GPIO".
++ */
++&i2c0 {
++	/delete-node/ camera@0x35;
++
++	sensor0: camera@0x30 {
++		compatible = "anyka,sensor0";
++		reg = <0x30>;
++		reset-gpio = <&gpio XGPIO_019 1>;
++		pwdn-gpio = <&gpio 0xffff 1>;
++
++		port {
++			sensor0_0: endpoint@0 {
++				remote-endpoint = <&mipi0_in>;
++			};
++		};
++	};
++};
++
++/* A second I2C bus is wired. pwm0 sits on the same pad (GPIO 48), so it goes off. */
++&i2c1 {
++	status = "okay";
++};
++
++&pwm0 {
++	status = "disable";
++};
++
++/* IR PWM: enabled, 100 ns duty, 500 ns period. */
++&pwm3 {
++	status = "okay";
++	duty-ns = <100>;
++	period-ns = <500>;
++};
++
++/*
++ * Lane swap 1 4 0 2 3 5 (SENSOR_D1, SENSOR_C0, SENSOR_D0, SENSOR_D2,
++ * SENSOR_D3, SENSOR_C1). The EVB is 0 4 1 2 3 5.
++ */
++&vi0 {
++	csi_mipi_lane_swap = <
++		SENSOR_D1
++		SENSOR_C0
++		SENSOR_D0
++		SENSOR_D2
++		SENSOR_D3
++		SENSOR_C1
++	>;
++};
++
++/*
++ * GPIO 37 is the EVB speaker-enable and also enables the USB Wi-Fi, so the
++ * codec must not claim it. speak-gpios-en stays; userland drives the pin.
++ */
++&adc_dac {
++	/delete-property/ speak-gpios;
++	/delete-property/ pinctrl-0;
++};
++
++/* No PHY. Its reset is GPIO 24, which is a PTZ motor line. */
++&ethernet {
++	status = "disable";
++};
++
++/* EVB LEDs claim GPIO 10 (SD detect), 65 and 27 (motors). */
++&leds {
++	status = "disable";
++};
++
++&adkeys {
++	status = "disable";
++};
+-- 
+2.53.0
+

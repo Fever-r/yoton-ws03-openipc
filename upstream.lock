@@ -1,0 +1,17 @@
+# Upstream pins for this layer (sourced by scripts/apply_layer.sh and the Makefile).
+# v1.0.0 was built from exactly these. Moving a pin means a new build and a new hardware test.
+
+FIRMWARE_URL=https://github.com/OpenIPC/firmware.git
+# OpenIPC/firmware master, 2026-11-28 ("S40network: bring up eth0 only when it exists", #2890)
+FIRMWARE_PIN=ac5c5723a5de8a4a926024e39031c86b80e9cc53
+# Upstream commits merged after the pin that this layer needs, applied from the clone's history:
+#   321c3308a anyka-osdrv-ak3918av130: load mmc_block after ak_mci (OpenIPC/firmware#3000)
+FIRMWARE_BACKPORTS="321c3308a16fe4be50cda5dfef1f0c7ae8b5c262"
+
+# The kernel is set in external/board/configs/ak3918av130_ws03_lite_defconfig:
+# OpenIPC/linux 4e731eda0651a808ef324747c6942311a3bfca26 (#329) plus the WS03 device tree
+# patch in external/board/ak3918ev300/ws03-kernel-patches/ (merged upstream later as
+# OpenIPC/linux#338, after that pin).
+LINUX_PIN=4e731eda0651a808ef324747c6942311a3bfca26
+
+DEFCONFIG=ak3918av130_ws03_lite

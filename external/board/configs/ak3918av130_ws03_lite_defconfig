@@ -1,0 +1,98 @@
+# Architecture
+BR2_arm=y
+
+# Downloads. Turned on (audit P1-10) now that every package this board builds
+# has a hash line: mbedtls-openipc, atbm606x-openipc, ipctool and
+# libcurl-openipc gained a .hash, onvif-simple-server gained its LICENSE line,
+# and the custom kernel tarball's hash lives in
+# general/package/all-patches/linux/linux.hash. A swapped or truncated download
+# now stops the build instead of being used.
+#
+# One download stays unverified on purpose: toolchain.anyka-ak3918ev300.tgz is
+# a release asset OpenIPC regenerates, so a pinned hash would break the build on
+# the next toolchain rebuild. Buildroot 2024.02.10 warns for a package with no
+# hash file at all and continues (support/download/check-hash); the hard error is
+# a hash file that exists but has no line for the file being fetched, which is
+# what the kernel tarball would have been without the file above.
+BR2_DOWNLOAD_FORCE_CHECK_HASHES=y
+
+# Toolchain
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM=y
+BR2_TOOLCHAIN_EXTERNAL_DOWNLOAD=y
+BR2_TOOLCHAIN_EXTERNAL_URL="https://github.com/openipc/firmware/releases/download/$(OPENIPC_TOOLCHAIN).tgz"
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM_PREFIX="arm-openipc-linux-musleabi"
+BR2_TOOLCHAIN_EXTERNAL_HEADERS_4_4=y
+BR2_TOOLCHAIN_EXTERNAL_CUSTOM_MUSL=y
+BR2_TOOLCHAIN_EXTERNAL_CXX=y
+
+# Kernel
+# Pinned to OpenIPC/linux 4e731eda0651 (#329, the head of anyka-ak3918ev300
+# on 2026-11-27) because the WS03 DTS is not in that branch yet: the patch
+# directory adds it. Drop the pin and the patch once the DTS is merged.
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://github.com/openipc/linux/archive/4e731eda0651a808ef324747c6942311a3bfca26.tar.gz"
+BR2_LINUX_KERNEL_PATCH="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/ws03-kernel-patches"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/ak3918av130.generic.config"
+# First: OpenIPC/builder#273's fragment (cfg80211/mac80211 off for the
+# ATBM606x driver's own), copied unchanged. Second: the one WS03 line, which
+# DTB arch/arm/boot/Makefile glues to the zImage.
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/ak3918av130-yoton-ws03.config $(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/ak3918av130-ws03.config"
+# builder#273 uses 0x80008000. The vendor U-Boot reads the uImage to 0x80008000
+# and runs it in place ("XIP Kernel Image"), so the 64-byte header sits there
+# and the entry must be the payload at 0x80008040. See REPORT.md section 3.
+BR2_LINUX_KERNEL_UIMAGE=y
+BR2_LINUX_KERNEL_UIMAGE_LOADADDR="0x80008040"
+BR2_LINUX_KERNEL_XZ=y
+
+# Filesystem
+BR2_PACKAGE_BUSYBOX_CONFIG="$(BR2_EXTERNAL)/package/busybox/busybox.config"
+BR2_PACKAGE_UBOOT_TOOLS=y
+BR2_PACKAGE_ZLIB=y
+# BR2_PACKAGE_IFUPDOWN_SCRIPTS is not set
+BR2_PACKAGE_WIRELESS_TOOLS=y
+BR2_PACKAGE_WPA_SUPPLICANT=y
+BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
+BR2_PACKAGE_WPA_SUPPLICANT_PASSPHRASE=y
+# AP mode: wpa_supplicant acts as the "WS03-Setup-<MAC4>" SoftAP so a camera
+# that has no home network yet can be set up from a phone (no hostapd binary).
+BR2_PACKAGE_WPA_SUPPLICANT_AP_SUPPORT=y
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_SQUASHFS=y
+BR2_TARGET_ROOTFS_SQUASHFS4_XZ=y
+
+# OpenIPC
+# SOC_MODEL stays ak3918av130: sysupgrade compares it with the second
+# dash-field of the hostname. Board identity is the defconfig name, the DTS
+# model and os-release BOARD_ID.
+BR2_OPENIPC_SOC_VENDOR="anyka"
+BR2_OPENIPC_SOC_MODEL="ak3918av130"
+BR2_OPENIPC_SOC_FAMILY="ak3918ev300"
+BR2_OPENIPC_VARIANT="lite"
+BR2_OPENIPC_FLASH_SIZE="8"
+
+# Packages
+BR2_PACKAGE_ANYKA_OSDRV_AK3918AV130=y
+# Wi-Fi: the on-board AltoBeam ATBM6132-C on USB (007a:6162), which the
+# stock firmware drives with atbm6132c_wifi_usb.ko. The generic image's other
+# USB Wi-Fi drivers need the kernel's cfg80211 and are left out.
+BR2_PACKAGE_ATBM606X_OPENIPC=y
+BR2_PACKAGE_DROPBEAR_OPENIPC=y
+BR2_PACKAGE_IPCTOOL=y
+BR2_PACKAGE_LIBCURL_OPENIPC=y
+BR2_PACKAGE_LIBCURL_OPENIPC_CURL=y
+# BR2_PACKAGE_LIBCURL_OPENIPC_PROXY_SUPPORT is not set
+# BR2_PACKAGE_LIBCURL_OPENIPC_COOKIES_SUPPORT is not set
+# BR2_PACKAGE_LIBCURL_OPENIPC_EXTRA_PROTOCOLS_FEATURES is not set
+# No majestic-webui: there is no Majestic for the AV130 yet, and its CGIs
+# would share the WS03 panel's Basic-auth realm without CSRF protection.
+# The WS03 panel (ws03-userland) serves /. Bring it back with Majestic.
+BR2_PACKAGE_MBEDTLS_OPENIPC=y
+# No gpio-motors: it installs camhi-motor, i2c-motor, ingenic-motor and
+# xm-kmotor (33,444 B), none of which any init script starts. The WS03 uses its
+# own ws03-motor (ws03-userland) for the pan/tilt steppers.
+# BR2_PACKAGE_MOTORS is not set
+BR2_PACKAGE_ONVIF_SIMPLE_SERVER=y
+BR2_PACKAGE_WS03_USERLAND=y
