@@ -2,6 +2,14 @@
 # runs the selftest and the unit tests on each, and attaches the binaries plus a
 # SHA256SUMS file to the GitHub Release of the pushed tag. Pull requests and pushes to main
 # only run the tests. No secrets are used beyond the default GITHUB_TOKEN.
+#
+# Only the Linux test job checks out the repository. The build jobs receive
+# tools/ws03-flasher/ as an artifact, because Windows cannot check out this repository:
+# the firmware package has a directory named `aux`, a reserved device name there.
+#
+# Manual run (Actions tab, "Run workflow", give an existing tag): builds the binaries for
+# that tag's release from this branch, after checking that tools/ws03-flasher/ here is
+# byte-identical to the tag's.
 name: release-flasher
 
 on:
@@ -9,6 +17,11 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing release tag to attach the binaries to, e.g. v1.0.0"
+        required: true
 
 permissions:
   contents: read
@@ -18,31 +31,48 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: manual run - the flasher source must equal the tag's
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          git rev-parse --verify "refs/tags/${TAG}^{commit}"
+          git diff --exit-code "refs/tags/${TAG}" HEAD -- tools/ws03-flasher
+          echo "tools/ws03-flasher is identical to ${TAG}"
       - name: selftest and unit tests (no hardware, no network)
         working-directory: tools/ws03-flasher
         run: |
           python -I -B ws03_flasher.py selftest
           python -I -B -m unittest discover -s tests -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flasher-source
+          path: tools/ws03-flasher/
 
   build:
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
             asset: ws03-flasher-linux-x86_64
-          - os: macos-14
+          - os: macos-latest
             asset: ws03-flasher-macos-arm64
           - os: windows-2022
             asset: ws03-flasher-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: flasher-source
+          path: src
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -50,7 +80,7 @@ jobs:
         run: python -m pip install --upgrade pip pyinstaller pyserial
       - name: build
         shell: bash
-        working-directory: tools/ws03-flasher
+        working-directory: src
         run: |
           python -I -B ws03_flasher.py selftest
           python -m PyInstaller --onefile --clean --noconfirm --name ws03-flasher \
@@ -59,7 +89,7 @@ jobs:
           BIN=dist/ws03-flasher; [ -f "$BIN" ] || BIN=dist/ws03-flasher.exe
           "$BIN" --version
           "$BIN" selftest
-          mkdir -p ../../out && cp "$BIN" "../../out/${{ matrix.asset }}"
+          mkdir -p ../out && cp "$BIN" "../out/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -73,6 +103,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: ws03-flasher-*
           path: out
           merge-multiple: true
       - name: checksums
@@ -81,5 +112,6 @@ jobs:
       - name: attach to the tag's release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" out/* --clobber --repo "${GITHUB_REPOSITORY}"
+          gh release upload "${TAG}" out/* --clobber --repo "${GITHUB_REPOSITORY}"
